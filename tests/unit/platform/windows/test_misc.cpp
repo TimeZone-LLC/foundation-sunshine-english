@@ -124,7 +124,9 @@ TEST(WindowsTextEncoding, FileLogKeepsSystemMessagesUtf8) {
   ASSERT_FALSE(bytes.empty());
   EXPECT_TRUE(platf::is_valid_utf8(bytes));
   EXPECT_NE(bytes.find("Windows system message"), std::string::npos);
-  EXPECT_NE(bytes.find(legacy_utf8), std::string::npos);
+  // Legacy bytes are decoded with the active ANSI code page, which is GBK only on zh-CN hosts.
+  const std::string expected_legacy = GetACP() == 936 ? legacy_utf8 : platf::to_utf8_best_effort(legacy_gbk, GetACP());
+  EXPECT_NE(bytes.find(expected_legacy), std::string::npos);
 }
 
 #endif
