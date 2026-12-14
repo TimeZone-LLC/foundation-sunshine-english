@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "config_session_binding.h"
 #include "nvenc/nvenc_config.h"
 
 namespace config {
@@ -324,6 +325,9 @@ namespace config {
     std::uint16_t port;
     std::string address_family;
     std::string bind_address;
+    // Capture-session policy: 1 (default) selects the console; 0 selects the
+    // automatic console/RDP policy. GUI identity is selected separately.
+    config_session_binding::mode_e session_binding;
 
     std::string log_file;
     bool restore_log;  // 是否恢复日志文件（true=恢复，false=覆盖）

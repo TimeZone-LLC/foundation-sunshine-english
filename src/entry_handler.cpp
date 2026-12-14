@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 
@@ -24,6 +25,7 @@
 
 extern "C" {
 #ifdef _WIN32
+  #include <windows.h>
   #include <iphlpapi.h>
 #endif
 }
@@ -90,6 +92,10 @@ namespace lifetime {
     int zero = 0;
     desired_exit_code.compare_exchange_strong(zero, exit_code);
 
+    // The deadline runs from the request. The main thread starts it only once it leaves its loop, which a start that is
+    // blocked in a driver call never does.
+    start_shutdown_watchdog();
+
     mail::man->event<bool>(mail::shutdown)->raise(true);
 
     // Termination will happen asynchronously, but the caller may
@@ -106,6 +112,39 @@ namespace lifetime {
 #else
     std::raise(SIGTRAP);
 #endif
+  }
+
+  void
+  force_terminate() {
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(desired_exit_code.load()));
+#else
+    std::_Exit(desired_exit_code.load());
+#endif
+  }
+
+  void
+  start_shutdown_watchdog() {
+    static std::atomic<bool> started { false };
+    if (started.exchange(true)) {
+      return;
+    }
+    try {
+      std::thread([]() {
+        std::this_thread::sleep_for(10s);
+#ifdef _WIN32
+        if (IsDebuggerPresent()) {
+          return;
+        }
+#endif
+        // Do not log or flush here: either can be the reason shutdown is stuck.
+        force_terminate();
+      }).detach();
+    }
+    catch (...) {
+      // Without a watchdog we cannot safely enter potentially blocking cleanup.
+      force_terminate();
+    }
   }
 
   char **

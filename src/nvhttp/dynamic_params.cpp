@@ -181,9 +181,10 @@ namespace nvhttp::dynamic_params {
         }
         case video::dynamic_param_type_e::FPS: {
           float fps = std::stof(param_value);
-          if (fps <= 0.0f || fps > 1000.0f) {
+          // Written as a range test so NaN fails it too; a tiny positive rate would overflow the frame interval.
+          if (!(fps >= 1.0f && fps <= 1000.0f)) {
             BOOST_LOG(warning) << "Change dynamic param error: invalid FPS value";
-            set_error(tree, 400, "Invalid FPS value. Must be between 0 and 1000");
+            set_error(tree, 400, "Invalid FPS value. Must be between 1 and 1000");
             return;
           }
           param.value.float_value = fps;

@@ -13,15 +13,28 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "../src/config_session_binding.h"
+#include "sunshinesvc_log.h"
 #include "sunshinesvc_state.h"
 
 // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
   #define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
 #endif
+
+constexpr DWORD invalid_session_id = 0xFFFFFFFF;
+constexpr ULONGLONG session_reselect_delay_ms = 1000;
+
+struct user_session_selection_t {
+  DWORD session_id = invalid_session_id;
+  bool query_failed = false;
+};
 
 SERVICE_STATUS_HANDLE service_status_handle;
 SERVICE_STATUS service_status;
@@ -60,10 +73,23 @@ HandlerEx(DWORD dwControl, DWORD dwEventType, LPVOID lpEventData, LPVOID lpConte
       return NO_ERROR;
 
     case SERVICE_CONTROL_SESSIONCHANGE:
-      // If a new session connects to the console, restart Sunshine
-      // to allow it to spawn inside the new console session.
-      if (dwEventType == WTS_CONSOLE_CONNECT) {
-        SetEvent(session_change_event);
+      // Re-evaluate the capture and GUI sessions whenever the console or an
+      // RDP session changes. The physical console session is not necessarily
+      // the session containing the signed-in user (for example, RDP can be
+      // active while the console session is only connected).
+      switch (dwEventType) {
+        case WTS_CONSOLE_CONNECT:
+        case WTS_CONSOLE_DISCONNECT:
+        case WTS_REMOTE_CONNECT:
+        case WTS_REMOTE_DISCONNECT:
+        case WTS_SESSION_LOGON:
+        case WTS_SESSION_LOGOFF:
+        case WTS_SESSION_LOCK:
+        case WTS_SESSION_UNLOCK:
+          SetEvent(session_change_event);
+          break;
+        default:
+          break;
       }
       return NO_ERROR;
 
@@ -129,7 +155,7 @@ AllocateProcThreadAttributeList(DWORD attribute_count) {
 }
 
 HANDLE
-DuplicateTokenForSession(DWORD console_session_id) {
+DuplicateTokenForSession(DWORD session_id) {
   HANDLE current_token;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &current_token)) {
     return NULL;
@@ -144,13 +170,151 @@ DuplicateTokenForSession(DWORD console_session_id) {
 
   CloseHandle(current_token);
 
-  // Change the duplicated token to the console session ID
-  if (!SetTokenInformation(new_token, TokenSessionId, &console_session_id, sizeof(console_session_id))) {
+  // Change the duplicated token to the target session ID
+  if (!SetTokenInformation(new_token, TokenSessionId, &session_id, sizeof(session_id))) {
     CloseHandle(new_token);
     return NULL;
   }
 
   return new_token;
+}
+
+user_session_selection_t
+FindActiveUserSessionId() {
+  const auto console_session_id = WTSGetActiveConsoleSessionId();
+
+  PWTS_SESSION_INFOW session_info = nullptr;
+  DWORD session_count = 0;
+  if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &session_info, &session_count)) {
+    return { invalid_session_id, true };
+  }
+
+  DWORD active_rdp_session_id = invalid_session_id;
+  DWORD active_user_session_id = invalid_session_id;
+  for (DWORD index = 0; index < session_count; ++index) {
+    const auto &session = session_info[index];
+    if (session.State != WTSActive) {
+      continue;
+    }
+
+    LPWSTR username = nullptr;
+    DWORD bytes_returned = 0;
+    const bool user_query_succeeded = WTSQuerySessionInformationW(
+      WTS_CURRENT_SERVER_HANDLE,
+      session.SessionId,
+      WTSUserName,
+      &username,
+      &bytes_returned);
+    const bool has_user = user_query_succeeded &&
+                          username != nullptr &&
+                          username[0] != L'\0';
+    if (username != nullptr) {
+      WTSFreeMemory(username);
+    }
+    if (!user_query_succeeded) {
+      WTSFreeMemory(session_info);
+      return { invalid_session_id, true };
+    }
+    if (!has_user) {
+      continue;
+    }
+
+    // If the physical console itself has an active user, keep preferring it.
+    if (session.SessionId == console_session_id) {
+      const auto selected_session_id = session.SessionId;
+      WTSFreeMemory(session_info);
+      return { selected_session_id, false };
+    }
+
+    LPWSTR protocol = nullptr;
+    bytes_returned = 0;
+    USHORT protocol_type = 0;
+    if (WTSQuerySessionInformationW(
+          WTS_CURRENT_SERVER_HANDLE,
+          session.SessionId,
+          WTSClientProtocolType,
+          &protocol,
+          &bytes_returned)) {
+      if (protocol != nullptr && bytes_returned >= sizeof(protocol_type)) {
+        protocol_type = *reinterpret_cast<USHORT *>(protocol);
+      }
+      if (protocol != nullptr) {
+        WTSFreeMemory(protocol);
+      }
+    }
+
+    if (protocol_type == 2 && active_rdp_session_id == invalid_session_id) {
+      active_rdp_session_id = session.SessionId;
+    }
+    if (active_user_session_id == invalid_session_id) {
+      active_user_session_id = session.SessionId;
+    }
+  }
+
+  WTSFreeMemory(session_info);
+  if (active_rdp_session_id != invalid_session_id) {
+    return { active_rdp_session_id, false };
+  }
+  return { active_user_session_id, false };
+}
+
+// The install directory is the parent of the tools directory holding this service.
+std::wstring
+InstallDirectory() {
+  std::wstring service_path(32768, L'\0');
+  const auto length = GetModuleFileNameW(NULL, service_path.data(), static_cast<DWORD>(service_path.size()));
+  if (length == 0 || length >= service_path.size()) {
+    return {};
+  }
+  service_path.resize(length);
+  const auto tools = service_path.find_last_of(L"\\/");
+  if (tools == std::wstring::npos || tools == 0) {
+    return {};
+  }
+  const auto install = service_path.find_last_of(L"\\/", tools - 1);
+  if (install == std::wstring::npos) {
+    return {};
+  }
+  return service_path.substr(0, install);
+}
+
+// Capture uses the console by default. `session_binding = 0` in sunshine.conf
+// follows the active interactive user instead; GUI selection is independent.
+config_session_binding::mode_e
+session_binding_mode() {
+  const auto install_directory = InstallDirectory();
+  if (install_directory.empty()) {
+    return config_session_binding::default_mode;
+  }
+  const std::filesystem::path config_path = std::filesystem::path(install_directory) / L"config" / L"sunshine.conf";
+  std::ifstream conf_file(config_path);
+  if (!conf_file.is_open()) {
+    return config_session_binding::default_mode;
+  }
+  std::string line;
+  while (std::getline(conf_file, line)) {
+    const auto comment = line.find('#');
+    if (comment != std::string::npos) {
+      line.resize(comment);
+    }
+    const auto separator = line.find('=');
+    if (separator == std::string::npos) {
+      continue;
+    }
+    const auto trim = [](std::string &text) {
+      const auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
+      text.erase(text.begin(), std::find_if_not(text.begin(), text.end(), is_space));
+      text.erase(std::find_if_not(text.rbegin(), text.rend(), is_space).base(), text.end());
+    };
+    std::string key = line.substr(0, separator);
+    std::string value = line.substr(separator + 1);
+    trim(key);
+    trim(value);
+    if (key == config_session_binding::key) {
+      return config_session_binding::parse_or_default(value);
+    }
+  }
+  return config_session_binding::default_mode;
 }
 
 struct GuiAgentProcess {
@@ -361,27 +525,6 @@ RetryWaitTimeout(ULONGLONG retry_at_ms) {
   return static_cast<DWORD>(std::min<ULONGLONG>(retry_at_ms - now, MAXDWORD - 1));
 }
 
-HANDLE
-OpenLogFileHandle() {
-  WCHAR log_file_name[MAX_PATH];
-
-  // Create sunshine.log in the Temp folder (usually %SYSTEMROOT%\Temp)
-  GetTempPathW(_countof(log_file_name), log_file_name);
-  wcscat_s(log_file_name, L"sunshine.log");
-
-  // The file handle must be inheritable for our child process to use it
-  SECURITY_ATTRIBUTES security_attributes = { sizeof(security_attributes), NULL, TRUE };
-
-  // Overwrite the old sunshine.log
-  return CreateFileW(log_file_name,
-    GENERIC_WRITE,
-    FILE_SHARE_READ,
-    &security_attributes,
-    CREATE_ALWAYS,
-    0,
-    NULL);
-}
-
 bool
 RunTerminationHelper(HANDLE console_token, DWORD pid) {
   WCHAR module_path[MAX_PATH];
@@ -414,19 +557,20 @@ RunTerminationHelper(HANDLE console_token, DWORD pid) {
     return false;
   }
 
-  // Wait for the termination helper to complete
-  WaitForSingleObject(process_info.hProcess, INFINITE);
-
-  // Check the exit status of the helper process
-  DWORD exit_code;
-  GetExitCodeProcess(process_info.hProcess, &exit_code);
+  // Bound the helper wait before the Core's 20-second graceful wait.
+  const auto wait_result = WaitForSingleObject(process_info.hProcess, 3000);
+  DWORD exit_code = ERROR_PROCESS_ABORTED;
+  const bool succeeded = wait_result == WAIT_OBJECT_0 &&
+                         GetExitCodeProcess(process_info.hProcess, &exit_code) && exit_code == 0;
+  if (wait_result != WAIT_OBJECT_0) {
+    TerminateProcess(process_info.hProcess, ERROR_PROCESS_ABORTED);
+  }
 
   // Cleanup handles
   CloseHandle(process_info.hProcess);
   CloseHandle(process_info.hThread);
 
-  // If the helper process returned 0, it succeeded
-  return exit_code == 0;
+  return succeeded;
 }
 
 VOID WINAPI
@@ -478,7 +622,14 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
     return;
   }
 
-  auto log_file_handle = OpenLogFileHandle();
+  auto log_file_handle = sunshinesvc::open_primary_log_handle();
+  if (log_file_handle == INVALID_HANDLE_VALUE) {
+    // A lingering Sunshine.exe holds the inherited log handle open, which can
+    // fail the open above with ERROR_SHARING_VIOLATION. The service must
+    // never refuse to start over a log file: degrade to a fallback sink so
+    // the core can still be launched and recovered.
+    log_file_handle = sunshinesvc::open_fallback_log_handle();
+  }
   if (log_file_handle == INVALID_HANDLE_VALUE) {
     // Tell SCM we failed to start
     service_status.dwWin32ExitCode = GetLastError();
@@ -521,7 +672,7 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
   SetServiceStatus(service_status_handle, &service_status);
 
   GuiAgentProcess gui_agent;
-  DWORD gui_agent_session_id = 0xFFFFFFFF;
+  DWORD gui_agent_session_id = invalid_session_id;
   DWORD gui_agent_last_error = ERROR_SUCCESS;
   ULONGLONG gui_agent_retry_at_ms = 0;
   sunshinesvc::GuiRestartBackoff gui_agent_backoff;
@@ -543,6 +694,10 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
   };
 
   const auto acquire_gui_agent = [&]() {
+    if (gui_agent_session_id == invalid_session_id) {
+      gui_agent_retry_at_ms = GetTickCount64() + sunshinesvc::GUI_REATTACH_POLL_MS;
+      return;
+    }
     bool attached_to_existing = false;
     const auto error = AcquireGuiAgent(gui_agent_session_id, gui_agent, attached_to_existing);
     if (error == ERROR_SUCCESS) {
@@ -571,6 +726,10 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
   };
 
   const auto reattach_gui_agent = [&]() {
+    if (gui_agent_session_id == invalid_session_id) {
+      gui_agent_retry_at_ms = GetTickCount64() + sunshinesvc::GUI_REATTACH_POLL_MS;
+      return;
+    }
     std::wstring gui_directory;
     std::wstring gui_path;
     auto existing_process = FindExistingGuiAgent(gui_agent_session_id, gui_directory, gui_path);
@@ -637,9 +796,27 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
     }
   };
 
+  const auto select_gui_session = [&](DWORD next_session_id) {
+    if (gui_agent_session_id == next_session_id) {
+      return;
+    }
+    // Closing the supervision handle does not terminate an agent in the old
+    // session. It can be reattached if that user session becomes active again.
+    CloseGuiAgentHandle(gui_agent);
+    gui_agent_session_id = next_session_id;
+    gui_agent_last_error = ERROR_SUCCESS;
+    gui_agent_retry_at_ms = 0;
+    if (next_session_id == invalid_session_id) {
+      gui_agent_retry_at_ms = GetTickCount64() + sunshinesvc::GUI_REATTACH_POLL_MS;
+    }
+    gui_agent_backoff.reset();
+    gui_agent_restart_policy.resume_supervision();
+    gui_agent_log_limiter.reset();
+  };
+
   // Wait out the current restart delay before each Sunshine.exe launch, until
   // the stop event is set. A resume from suspend cuts the wait short so the
-  // console session is re-probed as soon as the machine is usable again.
+  // user sessions are re-probed as soon as the machine is usable again.
   while (true) {
     const HANDLE core_wait_objects[] = { stop_event, power_resume_event };
     const auto core_wait_result =
@@ -648,7 +825,7 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
       break;
     }
     if (core_wait_result == WAIT_OBJECT_0 + 1) {
-      log_power_resume("re-probing the console session before relaunching Sunshine.exe");
+      log_power_resume("re-probing the user sessions before relaunching Sunshine.exe");
     }
     else if (core_wait_result != WAIT_TIMEOUT) {
       // The wait itself failed, which we have no way to recover from.
@@ -656,25 +833,46 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
       break;
     }
 
-    auto console_session_id = WTSGetActiveConsoleSessionId();
-    if (console_session_id == 0xFFFFFFFF) {
-      // No console session yet. This is not a Sunshine failure, so keep polling
-      // at the base cadence instead of at an escalated restart delay.
+    // Capture follows session_binding (the console by default); the GUI agent
+    // always follows the active interactive user, which may be an RDP session.
+    const auto binding_mode = session_binding_mode();
+    const auto selection = FindActiveUserSessionId();
+    auto interactive_session_id = selection.session_id;
+    if (selection.query_failed) {
+      interactive_session_id = gui_agent_session_id;
+    }
+    const auto targets = config_session_binding::select_sessions(
+      binding_mode, WTSGetActiveConsoleSessionId(), interactive_session_id);
+    if (!selection.query_failed) {
+      select_gui_session(targets.gui);
+    }
+
+    // GUI availability does not depend on the capture core's session or on a
+    // successful core start. A token lookup failure is retried without reviving
+    // a GUI that the user deliberately quit.
+    if (gui_agent.handle != NULL && WaitForSingleObject(gui_agent.handle, 0) == WAIT_OBJECT_0) {
+      handle_gui_agent_exit();
+    }
+    if (gui_agent.handle == NULL && RetryWaitTimeout(gui_agent_retry_at_ms) == 0) {
+      if (gui_agent_restart_policy.launch_allowed()) {
+        acquire_gui_agent();
+      }
+      else {
+        reattach_gui_agent();
+      }
+    }
+
+    if ((selection.query_failed && binding_mode == config_session_binding::mode_e::automatic) ||
+        targets.capture == invalid_session_id) {
+      // No capture session yet, or automatic selection could not be queried.
+      // This is not a Sunshine failure, so keep polling at the base cadence
+      // instead of at an escalated restart delay.
       core_retry_delay_ms = sunshinesvc::CORE_RESTART_INITIAL_DELAY_MS;
       continue;
     }
+    const DWORD session_id = targets.capture;
 
-    if (gui_agent_session_id != console_session_id) {
-      CloseGuiAgentHandle(gui_agent);
-      gui_agent_session_id = console_session_id;
-      gui_agent_last_error = ERROR_SUCCESS;
-      gui_agent_retry_at_ms = 0;
-      gui_agent_backoff.reset();
-      gui_agent_restart_policy.resume_supervision();
-      gui_agent_log_limiter.reset();
-    }
-
-    auto console_token = DuplicateTokenForSession(console_session_id);
+    auto console_token = DuplicateTokenForSession(session_id);
     if (console_token == NULL) {
       continue;
     }
@@ -718,7 +916,7 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
       core_retry_delay_ms = core_backoff.next_delay();
       if (launch_error != core_last_launch_error) {
         WriteServiceLog(log_file_handle,
-          "Failed to launch Sunshine.exe in session " + std::to_string(console_session_id) +
+          "Failed to launch Sunshine.exe in session " + std::to_string(session_id) +
             " (Win32 error " + std::to_string(launch_error) + "); retrying in " +
             std::to_string(core_retry_delay_ms) + " ms");
       }
@@ -729,7 +927,7 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
     core_started_at_ms = GetTickCount64();
     if (core_last_launch_error != ERROR_SUCCESS) {
       WriteServiceLog(log_file_handle,
-        "Sunshine.exe launched in session " + std::to_string(console_session_id) +
+        "Sunshine.exe launched in session " + std::to_string(session_id) +
           " (PID " + std::to_string(process_info.dwProcessId) + ") after a launch failure");
       core_last_launch_error = ERROR_SUCCESS;
     }
@@ -760,13 +958,29 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
     }
 
     bool still_running;
+    // A failed session lookup keeps the current core and retries the
+    // selection after a bounded delay.
+    bool session_reselect_pending = selection.query_failed;
+    ULONGLONG session_reselect_at_ms = 0;
+    if (selection.query_failed) {
+      session_reselect_at_ms = GetTickCount64() + session_reselect_delay_ms;
+    }
     do {
       // Wait on the exact GUI process while it is managed. After a clean exit,
       // only a low-frequency lookup runs so externally launched replacements
       // can be reattached without allowing the service to revive the GUI.
       const HANDLE wait_objects[] = { stop_event, process_info.hProcess, session_change_event, power_resume_event, gui_agent.handle };
       const DWORD wait_object_count = gui_agent.handle == NULL ? 4 : 5;
-      const DWORD wait_timeout = gui_agent.handle == NULL ? RetryWaitTimeout(gui_agent_retry_at_ms) : INFINITE;
+      DWORD wait_timeout = INFINITE;
+      if (gui_agent.handle == NULL) {
+        wait_timeout = RetryWaitTimeout(gui_agent_retry_at_ms);
+      }
+      if (session_reselect_pending) {
+        const auto reselect_timeout = RetryWaitTimeout(session_reselect_at_ms);
+        if (wait_timeout == INFINITE || reselect_timeout < wait_timeout) {
+          wait_timeout = reselect_timeout;
+        }
+      }
       const auto wait_result = WaitForMultipleObjects(wait_object_count, wait_objects, FALSE, wait_timeout);
       switch (wait_result) {
         case WAIT_TIMEOUT:
@@ -778,6 +992,27 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
             still_running = true;
             break;
           }
+          if (session_reselect_pending && RetryWaitTimeout(session_reselect_at_ms) == 0) {
+            session_reselect_pending = false;
+            SetEvent(session_change_event);
+            still_running = true;
+            break;
+          }
+          if (gui_agent.handle != NULL) {
+            // Only the session reselect timer can expire while the GUI is managed.
+            still_running = true;
+            break;
+          }
+          if (gui_agent_session_id == invalid_session_id) {
+            const auto gui_selection = FindActiveUserSessionId();
+            if (!gui_selection.query_failed && gui_selection.session_id != invalid_session_id) {
+              // Re-evaluate both targets: automatic capture may also need to
+              // move when a user becomes active without a delivered event.
+              SetEvent(session_change_event);
+              still_running = true;
+              break;
+            }
+          }
           if (gui_agent_restart_policy.launch_allowed()) {
             acquire_gui_agent();
           }
@@ -787,14 +1022,30 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
           still_running = true;
           break;
 
-        case WAIT_OBJECT_0 + 2:
-          if (WTSGetActiveConsoleSessionId() == console_session_id) {
-            // The active console session didn't actually change. Let Sunshine keep running.
+        case WAIT_OBJECT_0 + 2: {
+          const auto next_user = FindActiveUserSessionId();
+          const auto update = config_session_binding::update_sessions(
+            binding_mode, session_id, gui_agent_session_id, WTSGetActiveConsoleSessionId(),
+            next_user.session_id, next_user.query_failed);
+          if (update.update_gui) {
+            select_gui_session(update.targets.gui);
+          }
+          if (update.retry) {
+            session_reselect_pending = true;
+            session_reselect_at_ms = GetTickCount64() + session_reselect_delay_ms;
+          }
+          else {
+            session_reselect_pending = false;
+          }
+          if (!update.restart_capture) {
+            // GUI-only changes and transient lookup failures must not
+            // interrupt capture. A failed lookup is retried above.
             still_running = true;
             continue;
           }
           // Fall-through to terminate Sunshine.exe and start it again.
           [[fallthrough]];
+        }
         case WAIT_OBJECT_0:
           // The service is shutting down, so try to gracefully terminate Sunshine.exe.
           // If it doesn't terminate in 20 seconds, we will forcefully terminate it.
@@ -802,6 +1053,13 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
               WaitForSingleObject(process_info.hProcess, 20000) != WAIT_OBJECT_0) {
             // If it won't terminate gracefully, kill it now
             TerminateProcess(process_info.hProcess, ERROR_PROCESS_ABORTED);
+            // Termination may still wait for pending I/O. Record an incomplete
+            // exit without assuming the cause of the stalled process.
+            if (WaitForSingleObject(process_info.hProcess, 5000) != WAIT_OBJECT_0) {
+              WriteServiceLog(log_file_handle,
+                "Core PID " + std::to_string(process_info.dwProcessId) +
+                  " did not exit within 5 seconds after force termination; ports and files may remain held");
+            }
           }
           // A service-driven stop is not a Sunshine failure, so any relaunch
           // starts from the base cadence again.
@@ -834,7 +1092,7 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
             // so a persistently broken install stops hammering the machine.
             core_retry_delay_ms = core_backoff.next_delay(core_runtime_ms);
             WriteServiceLog(log_file_handle,
-              "Sunshine.exe exited in session " + std::to_string(console_session_id) +
+              "Sunshine.exe exited in session " + std::to_string(session_id) +
                 " (PID " + std::to_string(process_info.dwProcessId) + ", exit code " +
                 std::to_string(exit_code) + ", runtime " + std::to_string(core_runtime_ms) +
                 " ms); restarting in " + std::to_string(core_retry_delay_ms) + " ms");
@@ -846,15 +1104,11 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
         case WAIT_OBJECT_0 + 3: {
           // The machine resumed from sleep. Re-probe everything that a power
           // transition can invalidate before trusting the current lifecycle.
-          log_power_resume("verifying the console session and the supervised processes");
+          log_power_resume("verifying the user sessions and the supervised processes");
 
-          if (WTSGetActiveConsoleSessionId() != console_session_id) {
-            // Let the session change branch re-verify and restart Sunshine.exe
-            // in the new console session.
-            SetEvent(session_change_event);
-            still_running = true;
-            break;
-          }
+          // Let the session change branch re-verify both targets. It restarts
+          // Sunshine.exe only when the capture session moved.
+          SetEvent(session_change_event);
 
           if (WaitForSingleObject(process_info.hProcess, 0) == WAIT_OBJECT_0) {
             // Sunshine.exe did not survive the power transition. Let the next

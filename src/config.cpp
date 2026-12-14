@@ -673,6 +673,7 @@ namespace config {
     47989,  // Base port number
     "ipv4",  // Address family
     {},  // Bind address
+    config_session_binding::default_mode,  // Capture session binding
     file_handler::path_to_utf8(platf::appdata() / "sunshine.log"),  // log file
     false,  // restore_log - 默认不恢复日志文件
     50,  // max_log_size_mb - 默认50MB，超过自动轮转
@@ -1733,6 +1734,12 @@ namespace config {
     string_restricted_f(vars, "address_family", sunshine.address_family, {"ipv4"sv, "both"sv});
     string_f(vars, "bind_address", sunshine.bind_address);
 
+    const auto session_binding_key = std::string { config_session_binding::key };
+    if (const auto binding = vars.find(session_binding_key); binding != vars.end()) {
+      sunshine.session_binding = config_session_binding::parse_or_default(binding->second);
+      vars.erase(binding);
+    }
+
     bool upnp = false;
     bool_f(vars, "upnp"s, upnp);
 
@@ -2062,6 +2069,7 @@ namespace config {
 
       // 受保护的字段：由系统托盘控制，需要保留本地配置文件中的原有值
       const std::set<std::string> protectedFields = {
+        "session_binding",        // Read by the Windows service; not edited through the Web UI
         "vdd_keep_enabled",       // 由系统托盘控制，不通过Web UI修改
         "vdd_headless_create",    // 由系统托盘控制，不通过Web UI修改
       };

@@ -54,6 +54,18 @@ if (WIN32)
 endif ()
 add_test(NAME sunshinesvc_state_unit_tests COMMAND sunshinesvc_state_unit_tests)
 
+# The log sink tests exercise Windows file-sharing behavior from the service wrapper.
+if (WIN32)
+    add_executable(sunshinesvc_log_unit_tests
+            ${CMAKE_SOURCE_DIR}/tests/unit/test_sunshinesvc_log.cpp)
+    target_include_directories(sunshinesvc_log_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+    target_link_libraries(sunshinesvc_log_unit_tests gtest_main)
+    target_compile_options(sunshinesvc_log_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+    set_target_properties(sunshinesvc_log_unit_tests PROPERTIES CXX_STANDARD 23)
+    set_target_properties(sunshinesvc_log_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
+    add_test(NAME sunshinesvc_log_unit_tests COMMAND sunshinesvc_log_unit_tests)
+endif ()
+
 add_executable(video_probe_unit_tests
         ${CMAKE_SOURCE_DIR}/tests/unit/test_video_probe.cpp)
 target_include_directories(video_probe_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
@@ -535,6 +547,17 @@ if (WIN32)
             LINK_SEARCH_START_STATIC 1)
     add_test(NAME amf_rate_control_unit_tests COMMAND amf_rate_control_unit_tests)
 endif ()
+
+add_executable(display_bounded_call_unit_tests
+        ${CMAKE_SOURCE_DIR}/tests/unit/test_display_bounded_call.cpp)
+target_include_directories(display_bounded_call_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(display_bounded_call_unit_tests gtest_main)
+target_compile_options(display_bounded_call_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+set_target_properties(display_bounded_call_unit_tests PROPERTIES CXX_STANDARD 23)
+if (WIN32)
+    set_target_properties(display_bounded_call_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
+endif ()
+add_test(NAME display_bounded_call_unit_tests COMMAND display_bounded_call_unit_tests)
 
 set(NVENC_RATE_CONTROL_TEST_HEADERS "${CMAKE_SOURCE_DIR}/third-party/nvenc-headers/1301/include")
 if (EXISTS "${NVENC_RATE_CONTROL_TEST_HEADERS}/ffnvcodec/nvEncodeAPI.h")

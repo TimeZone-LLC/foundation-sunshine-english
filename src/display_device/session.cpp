@@ -7,6 +7,7 @@
 #include <utility>
 
 // local includes
+#include "bounded_call.h"
 #include "parsed_config.h"
 #include "session.h"
 #include "src/globals.h"
@@ -129,12 +130,13 @@ namespace display_device {
     std::chrono::seconds timeout_duration { 5 }; /**< A retry time for the timer. */
     std::function<bool()> retry_function; /**< Function to be executed until it succeeds. */
 
-    std::thread timer_thread; /**< A timer thread. */
     std::condition_variable sleep_cv; /**< Condition variable for waking up thread. */
 
     bool can_wake_up { false }; /**< Safeguard for the condition variable to prevent sporadic thread wake ups. */
     bool keep_alive { true }; /**< A kill switch for the thread when it has been woken up. */
     boost::optional<std::chrono::steady_clock::time_point> next_wake_up_time; /**< Next time point for thread to wake up. */
+    /**< A timer thread. Declared last: it starts in the constructor and reads every member above, which are only constructed before it when it comes after them. */
+    std::thread timer_thread;
   };
 
   session_t::deinit_t::~deinit_t() {
@@ -169,7 +171,14 @@ namespace display_device {
     // 初始化会话事件监听器（用于检测解锁事件）
     SessionEventListener::init();
     
-    session_t::get().restore_state();
+    // The recovery reads the display stack (CCD), and DisplayConfigGetDeviceInfo can block for minutes in the graphics driver, with the web UI not yet
+    // bound and no way to read the log. Start-up waits for the recovery a bounded time; a call that does not return runs on by itself and holds the
+    // session lock, so a stream that starts later waits behind it instead of changing the display under a recovery that has not finished.
+    constexpr std::chrono::seconds recovery_wait { 20 };
+    if (!run_bounded([] { session_t::get().restore_state(); }, recovery_wait)) {
+      BOOST_LOG(error) << "The display recovery did not finish within " << recovery_wait.count()
+                       << " s (the display driver does not answer); the host starts without waiting for it";
+    }
     return std::make_unique<deinit_t>();
   }
 
@@ -427,7 +436,7 @@ namespace display_device {
 
     // Parsing is side-effect free. From this point on, parsed_config is the
     // single source of truth for whether this session needs VDD preparation.
-    const bool rdp_session_active = display_device::w_utils::is_any_rdp_session_active();
+    const bool rdp_session_active = display_device::w_utils::is_current_session_rdp();
     const bool is_rdp_blocking_vdd = !is_running_as_system_user && rdp_session_active;
     const bool use_vdd = parsed_config->use_vdd.value_or(false);
     const bool should_prepare_vdd = use_vdd && !is_rdp_blocking_vdd;

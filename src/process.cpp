@@ -62,7 +62,16 @@ namespace proc {
   class deinit_t: public platf::deinit_t {
   public:
     ~deinit_t() {
-      proc.terminate();
+      // a destructor cannot let an exception out: terminate() waits for the undo commands and a failed wait throws, which ended the host in std::terminate at shutdown
+      try {
+        proc.terminate();
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(error) << "Failed to terminate the running application during shutdown: "sv << e.what();
+      }
+      catch (...) {
+        BOOST_LOG(error) << "Failed to terminate the running application during shutdown"sv;
+      }
     }
   };
 
@@ -197,6 +206,7 @@ namespace proc {
 
   int
   proc_t::execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
+    std::lock_guard lifecycle(_lifecycle_mutex);
     // Ensure starting from a clean slate
     terminate();
 
@@ -400,6 +410,7 @@ namespace proc {
 
   void
   proc_t::terminate() {
+    std::lock_guard lifecycle(_lifecycle_mutex);
     std::error_code ec;
     placebo = false;
     terminate_process_group(_process, _process_group, _app.exit_timeout);

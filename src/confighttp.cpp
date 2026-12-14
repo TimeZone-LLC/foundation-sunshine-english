@@ -4528,6 +4528,8 @@ namespace confighttp {
 
       try {
         server->start(on_started);
+        // start() also returns, without a ready call, when shutdown stopped the server before it began: whoever waits for the start must not wait on.
+        signal_startup();
       }
       catch (boost::system::system_error &err) {
         signal_startup();

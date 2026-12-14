@@ -13,6 +13,7 @@
 #include <future>
 #include <optional>
 #include <queue>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -739,6 +740,27 @@ namespace stream {
     // path sends a pre-encoded black heartbeat without capture or an encoder.
     bool input_only_mode { false };
   };
+
+  /**
+   * Sessions whose video and audio threads may still produce packets. The broadcast threads read the session behind
+   * the pointer a queued packet carries; the queues are shared by all sessions, so a packet of a session that has
+   * ended (and been freed) can still be queued. The broadcast threads hold the lock for the packet they work on and
+   * unregister_live_session() waits for it.
+   */
+  std::shared_mutex live_sessions_mutex;
+  std::unordered_set<const session_t *> live_sessions;
+
+  void
+  register_live_session(const session_t *session) {
+    std::unique_lock lock(live_sessions_mutex);
+    live_sessions.insert(session);
+  }
+
+  void
+  unregister_live_session(const session_t *session) {
+    std::unique_lock lock(live_sessions_mutex);
+    live_sessions.erase(session);
+  }
 
   namespace session {
     // 高位表示显示设备正在重配置，低 31 位记录已登记的视频会话数。
@@ -2203,7 +2225,8 @@ namespace stream {
 
         const float new_fps = read_dynamic_param_f32(payload, WIRE_WORD_SIZE);
         
-        if (new_fps <= 0.0f || new_fps > 1000.0f) {
+        // Finite values from 1 to 1000 only: NaN passes a plain comparison and a tiny rate overflows the frame interval.
+        if (!(new_fps >= 1.0f && new_fps <= 1000.0f)) {
           BOOST_LOG(warning) << "Invalid FPS value: " << new_fps;
           return;
         }
@@ -3520,6 +3543,12 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto session = (session_t *) packet->channel_data;
+      // Held until the packet is sent so the session cannot be freed under it.
+      std::shared_lock live_lock(live_sessions_mutex);
+      if (!session || !live_sessions.count(session)) {
+        BOOST_LOG(debug) << "Dropping a video packet of a session that has ended"sv;
+        continue;
+      }
       session->last_video_activity_ms.store(steady_now_ms(), std::memory_order_relaxed);
       auto lowseq = session->video.lowseq;
 
@@ -3883,6 +3912,12 @@ namespace stream {
 
       TUPLE_2D_REF(channel_data, packet_data, *packet);
       auto session = (session_t *) channel_data;
+      // Held until the packet is sent so the session cannot be freed under it.
+      std::shared_lock live_lock(live_sessions_mutex);
+      if (!session || !live_sessions.count(session)) {
+        BOOST_LOG(debug) << "Dropping an audio packet of a session that has ended"sv;
+        continue;
+      }
       session->last_audio_activity_ms.store(steady_now_ms(), std::memory_order_relaxed);
 
       auto sequenceNumber = session->audio.sequenceNumber;
@@ -4460,6 +4495,8 @@ namespace stream {
         BOOST_LOG(debug) << "Waiting for input-only audio to end..."sv;
         enter(streaming::join_stage_e::audio_thread);
         session.audioThread.join();
+        // Packets still queued for this session are dropped from here on.
+        unregister_live_session(&session);
       }
       // 仅控制流会话没有视频/音频线程
       else if (!session.control_only) {
@@ -4468,6 +4505,8 @@ namespace stream {
         BOOST_LOG(debug) << "Waiting for audio to end..."sv;
         enter(streaming::join_stage_e::audio_thread);
         session.audioThread.join();
+        // Packets still queued for this session are dropped from here on.
+        unregister_live_session(&session);
       }
       else {
         BOOST_LOG(debug) << "Control-only session: skipping video/audio thread join"sv;
@@ -4623,10 +4662,12 @@ namespace stream {
 
       // 仅控制流会话不启动视频/音频线程
       if (session.input_only_mode && !session.control_only) {
+        register_live_session(&session);
         session.audioThread = std::thread { audioThread, &session };
         session.videoThread = std::thread { inputOnlyVideoThread, &session };
       }
       else if (!session.control_only) {
+        register_live_session(&session);
         session.audioThread = std::thread { audioThread, &session };
         session.videoThread = std::thread { videoThread, &session };
       }
