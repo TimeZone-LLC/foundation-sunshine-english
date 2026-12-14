@@ -185,6 +185,106 @@ TEST(VideoDynamicRange, PreservesSupportedHdrAndRejectsUnsupportedHdr444) {
   EXPECT_EQ(video::resolve_dynamic_range(encoder, requested).dynamicRange, 2);
 }
 
+/**
+ * @brief Reset the published probe results before and after each test.
+ */
+struct EncoderProbeResultsTest: testing::Test {
+  /**
+   * @brief Start from an empty published state.
+   */
+  void
+  SetUp() override {
+    video::reset_encoder_probe_results();
+  }
+
+  /**
+   * @brief Leave no published state behind for other tests.
+   */
+  void
+  TearDown() override {
+    video::reset_encoder_probe_results();
+  }
+};
+
+TEST_F(EncoderProbeResultsTest, FailedCodecProbeDoesNotPublishCapabilities) {
+  video::encoder_t encoder {"test", {}, {}, {}, {}, 0};
+  for (auto *codec : { &encoder.h264, &encoder.hevc, &encoder.av1 }) {
+    (*codec)[video::encoder_t::PASSED] = false;
+    (*codec)[video::encoder_t::YUV444] = true;
+    (*codec)[video::encoder_t::DYNAMIC_RANGE] = true;
+  }
+
+  video::record_encoder_probe_results(encoder);
+
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_FALSE(video::last_encoder_probe_supported_yuv444_for_codec[i]) << i;
+    EXPECT_FALSE(video::last_encoder_probe_supported_dynamic_range_for_codec[i]) << i;
+  }
+}
+
+TEST_F(EncoderProbeResultsTest, SubsequentProbeReplacesPriorResults) {
+  constexpr uint32_t ref_frames_invalidation = 1 << 8;  // Mirrors REF_FRAMES_INVALIDATION in video.cpp.
+  video::encoder_t first {"first", {}, {}, {}, {}, ref_frames_invalidation};
+  for (auto *codec : { &first.h264, &first.hevc, &first.av1 }) {
+    (*codec)[video::encoder_t::PASSED] = true;
+    (*codec)[video::encoder_t::YUV444] = true;
+    (*codec)[video::encoder_t::DYNAMIC_RANGE] = true;
+  }
+
+  // The second encoder only supports plain 8-bit 4:2:0 H.264.
+  video::encoder_t second {"second", {}, {}, {}, {}, 0};
+  second.h264[video::encoder_t::PASSED] = true;
+
+  video::record_encoder_probe_results(first);
+  ASSERT_TRUE(video::last_encoder_probe_supported_ref_frames_invalidation);
+  ASSERT_TRUE(video::last_encoder_probe_supported_yuv444_for_codec[1]);
+  ASSERT_TRUE(video::last_encoder_probe_supported_dynamic_range_for_codec[2]);
+
+  video::record_encoder_probe_results(second);
+
+  EXPECT_FALSE(video::last_encoder_probe_supported_ref_frames_invalidation);
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_FALSE(video::last_encoder_probe_supported_yuv444_for_codec[i]) << i;
+    EXPECT_FALSE(video::last_encoder_probe_supported_dynamic_range_for_codec[i]) << i;
+  }
+}
+
+TEST(HdrPipelineStatus, RunningStreamFollowsGlobalSwitchAndKeepsItsParameters) {
+  video::hdr_pipeline_status_t pipeline;
+  pipeline.nr_toggle_supported = true;
+  const auto id = video::register_hdr_pipeline_status(pipeline);
+  ASSERT_EQ(video::request_nr_enabled(id, true, 75), 202);
+  const auto off = video::requested_nr_settings(id, false).value();
+  EXPECT_FALSE(off.enabled);
+  EXPECT_EQ(off.scale_percent, 75);
+  video::update_hdr_pipeline_status(id, pipeline);
+  const auto on = video::requested_nr_settings(id, true).value();
+  EXPECT_TRUE(on.enabled);
+  EXPECT_GT(on.revision, off.revision);
+  EXPECT_EQ(video::requested_nr_settings(id, true)->revision, on.revision);
+  video::unregister_hdr_pipeline_status(id);
+}
+
+TEST(HdrPipelineStatus, RequestChangesRaiseADeferredSignal) {
+  video::hdr_pipeline_status_t pipeline;
+  pipeline.nr_toggle_supported = true;
+  const auto id = video::register_hdr_pipeline_status(pipeline);
+  const auto signal = video::nr_change_signal(id);
+  ASSERT_TRUE(signal);
+  EXPECT_TRUE(signal->pop(std::chrono::milliseconds { 0 }));
+  EXPECT_FALSE(signal->pop(std::chrono::milliseconds { 0 }));
+  signal->raise(false);
+  EXPECT_FALSE(signal->peek());
+  EXPECT_FALSE(signal->pop(std::chrono::milliseconds { 0 }));
+  EXPECT_EQ(video::request_nr_enabled(id, true), 202);
+  EXPECT_TRUE(signal->pop(std::chrono::milliseconds { 0 }));
+  EXPECT_FALSE(signal->pop(std::chrono::milliseconds { 0 }));
+  video::notify_nr_change();
+  EXPECT_TRUE(signal->pop(std::chrono::milliseconds { 0 }));
+  video::unregister_hdr_pipeline_status(id);
+  EXPECT_FALSE(video::nr_change_signal(id));
+}
+
 TEST(HdrPipelineStatus, LiveNrRequestsAreScopedAndSurviveStaleStatusPublication) {
   video::hdr_pipeline_status_t status;
   status.nr_toggle_supported = true;

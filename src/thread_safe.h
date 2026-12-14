@@ -24,7 +24,7 @@ namespace safe {
     void
     raise(Args &&...args) {
       std::lock_guard lg { _lock };
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_acquire)) {
         return;
       }
 
@@ -35,7 +35,25 @@ namespace safe {
         _status = status_t { std::forward<Args>(args)... };
       }
 
+      _has_status.store(static_cast<bool>(_status), std::memory_order_release);
       _cv.notify_all();
+    }
+
+    /**
+     * @brief Try to remove and return the next queued item without any further wait
+     *
+     * @return Removed queue item, or empty result when the queue is stopped or empty.
+     */
+    status_t
+    try_pop() {
+      std::lock_guard lg { _lock };
+      if (!_status) {
+        return util::false_v<status_t>;
+      }
+      auto val = std::move(_status);
+      _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
+      return val;
     }
 
     // pop and view should not be used interchangeably
@@ -43,20 +61,21 @@ namespace safe {
     pop() {
       std::unique_lock ul { _lock };
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_acquire)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
         _cv.wait(ul);
 
-        if (!_continue) {
+        if (!_continue.load(std::memory_order_acquire)) {
           return util::false_v<status_t>;
         }
       }
 
       auto val = std::move(_status);
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
       return val;
     }
 
@@ -66,18 +85,19 @@ namespace safe {
     pop(std::chrono::duration<Rep, Period> delay) {
       std::unique_lock ul { _lock };
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_acquire)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
-        if (!_continue || _cv.wait_for(ul, delay) == std::cv_status::timeout) {
+        if (!_continue.load(std::memory_order_acquire) || _cv.wait_for(ul, delay) == std::cv_status::timeout) {
           return util::false_v<status_t>;
         }
       }
 
       auto val = std::move(_status);
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
       return val;
     }
 
@@ -86,14 +106,14 @@ namespace safe {
     view() {
       std::unique_lock ul { _lock };
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_acquire)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
         _cv.wait(ul);
 
-        if (!_continue) {
+        if (!_continue.load(std::memory_order_acquire)) {
           return util::false_v<status_t>;
         }
       }
@@ -107,12 +127,12 @@ namespace safe {
     view(std::chrono::duration<Rep, Period> delay) {
       std::unique_lock ul { _lock };
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_acquire)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
-        if (!_continue || _cv.wait_for(ul, delay) == std::cv_status::timeout) {
+        if (!_continue.load(std::memory_order_acquire) || _cv.wait_for(ul, delay) == std::cv_status::timeout) {
           return util::false_v<status_t>;
         }
       }
@@ -122,14 +142,14 @@ namespace safe {
 
     bool
     peek() {
-      return _continue && (bool) _status;
+      return _continue.load(std::memory_order_acquire) && _has_status.load(std::memory_order_acquire);
     }
 
     void
     stop() {
       std::lock_guard lg { _lock };
 
-      _continue = false;
+      _continue.store(false, std::memory_order_release);
 
       _cv.notify_all();
     }
@@ -138,18 +158,20 @@ namespace safe {
     reset() {
       std::lock_guard lg { _lock };
 
-      _continue = true;
+      _continue.store(true, std::memory_order_release);
 
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
     }
 
     [[nodiscard]] bool
     running() const {
-      return _continue;
+      return _continue.load(std::memory_order_acquire);
     }
 
   private:
-    bool _continue { true };
+    std::atomic_bool _continue { true };
+    std::atomic_bool _has_status { false };
     status_t _status { util::false_v<status_t> };
 
     std::condition_variable _cv;

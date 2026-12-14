@@ -342,6 +342,9 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX "test_virtual_touchscreen_device\.cpp")
 
 set(ABR_TEST_STUB_SOURCE ${CMAKE_SOURCE_DIR}/tests/unit/abr_test_stubs.cpp)
 list(REMOVE_ITEM TEST_SOURCES ${ABR_TEST_STUB_SOURCE})
+# The AMF rate-control test needs the Windows-only AMF headers and runs in its
+# own target above.
+list(REMOVE_ITEM TEST_SOURCES ${CMAKE_SOURCE_DIR}/tests/unit/test_amf_rate_control.cpp)
 if (WIN32)
     # These tests depend on shader or generated backend paths and run in dedicated
     # targets above; do not compile a second copy into the aggregate suite.
@@ -478,6 +481,36 @@ if (WIN32)
     set_target_properties(thread_safe_queue_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
 endif ()
 add_test(NAME thread_safe_queue_unit_tests COMMAND thread_safe_queue_unit_tests)
+
+add_executable(encoder_probe_guard_unit_tests
+        ${CMAKE_SOURCE_DIR}/tests/unit/test_encoder_probe_guard.cpp)
+target_include_directories(encoder_probe_guard_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(encoder_probe_guard_unit_tests gtest_main)
+target_compile_options(encoder_probe_guard_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+set_target_properties(encoder_probe_guard_unit_tests PROPERTIES CXX_STANDARD 23)
+if (WIN32)
+    set_target_properties(encoder_probe_guard_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
+endif ()
+add_test(NAME encoder_probe_guard_unit_tests COMMAND encoder_probe_guard_unit_tests)
+
+# AMF rate-control derivation shared by both encoder paths (standalone and
+# avcodec-compatible). Windows-only: the AMF headers are staged with the AMF/
+# prefix by windows.cmake alone.
+if (WIN32)
+    add_executable(amf_rate_control_unit_tests
+            ${CMAKE_SOURCE_DIR}/tests/unit/test_amf_rate_control.cpp
+            ${CMAKE_SOURCE_DIR}/tests/tools/amf_rate_control_test_stubs.cpp
+            ${CMAKE_SOURCE_DIR}/src/amf/amf_avcodec_compat.cpp)
+    target_include_directories(amf_rate_control_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+    target_include_directories(amf_rate_control_unit_tests SYSTEM PRIVATE "${CMAKE_BINARY_DIR}/amf_include")
+    target_link_libraries(amf_rate_control_unit_tests Boost::log gtest_main)
+    target_compile_definitions(amf_rate_control_unit_tests PRIVATE ${SUNSHINE_DEFINITIONS})
+    target_compile_options(amf_rate_control_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+    set_target_properties(amf_rate_control_unit_tests PROPERTIES
+            CXX_STANDARD 23
+            LINK_SEARCH_START_STATIC 1)
+    add_test(NAME amf_rate_control_unit_tests COMMAND amf_rate_control_unit_tests)
+endif ()
 
 set(NVENC_RATE_CONTROL_TEST_HEADERS "${CMAKE_SOURCE_DIR}/third-party/nvenc-headers/1301/include")
 if (EXISTS "${NVENC_RATE_CONTROL_TEST_HEADERS}/ffnvcodec/nvEncodeAPI.h")

@@ -33,6 +33,7 @@ extern "C" {
 #include "cbs.h"
 #include "config.h"
 #include "display_device/display_device.h"
+#include "encoder_probe_guard.h"
 #include "globals.h"
 #include "hdr/dynamic_hdr_selection.h"
 #include "input.h"
@@ -61,6 +62,7 @@ namespace video {
   namespace {
     std::mutex hdr_pipeline_status_mutex;
     std::map<std::uint64_t, hdr_pipeline_status_t> hdr_pipeline_statuses;
+    std::map<std::uint64_t, std::shared_ptr<nr_change_signal_t>> hdr_pipeline_nr_signals;
     std::atomic<std::uint64_t> next_hdr_pipeline_status_id { 1 };
 
     std::optional<std::string>
@@ -124,6 +126,9 @@ namespace video {
 
     std::lock_guard lock { hdr_pipeline_status_mutex };
     hdr_pipeline_statuses[id] = std::move(registered);
+    auto signal = std::make_shared<nr_change_signal_t>();
+    signal->raise(true);
+    hdr_pipeline_nr_signals.emplace(id, std::move(signal));
     return id;
   }
 
@@ -172,18 +177,46 @@ namespace video {
     if (skin_structure_strength) it->second.nr_requested_skin_structure_strength = *skin_structure_strength;
     if (auto_mask) it->second.nr_requested_auto_mask = *auto_mask;
     ++it->second.nr_request_revision;
+    const auto signal = hdr_pipeline_nr_signals.at(id);
+    signal->raise(true);
     return 202;
   }
 
   std::optional<nr_request_t>
-  requested_nr_settings(std::uint64_t id) {
+  requested_nr_settings(std::uint64_t id, std::optional<bool> global_enabled) {
     std::lock_guard lock { hdr_pipeline_status_mutex };
     const auto it = hdr_pipeline_statuses.find(id);
     if (it == hdr_pipeline_statuses.end() || !it->second.nr_toggle_supported) return std::nullopt;
+    if (global_enabled && it->second.nr_requested_enabled != *global_enabled) {
+      it->second.nr_requested_enabled = *global_enabled;
+      ++it->second.nr_request_revision;
+    }
     return nr_request_t { it->second.nr_requested_enabled, it->second.nr_requested_scale_percent,
       it->second.nr_requested_intensity, it->second.nr_requested_ui_correction,
       it->second.nr_requested_motion_quality, it->second.nr_request_revision,
       it->second.nr_requested_style, it->second.nr_requested_skin_structure_strength, it->second.nr_requested_auto_mask };
+  }
+
+  std::shared_ptr<nr_change_signal_t>
+  nr_change_signal(std::uint64_t id) {
+    std::lock_guard lock { hdr_pipeline_status_mutex };
+    const auto it = hdr_pipeline_nr_signals.find(id);
+    return it == hdr_pipeline_nr_signals.end() ? nullptr : it->second;
+  }
+
+  void
+  notify_nr_change() {
+    std::vector<std::shared_ptr<nr_change_signal_t>> signals;
+    {
+      std::lock_guard lock { hdr_pipeline_status_mutex };
+      signals.reserve(hdr_pipeline_nr_signals.size());
+      for (const auto &[id, signal] : hdr_pipeline_nr_signals) {
+        signals.push_back(signal);
+      }
+    }
+    for (const auto &signal : signals) {
+      signal->raise(true);
+    }
   }
 
   bool
@@ -200,6 +233,8 @@ namespace video {
     it->second.nr_requested_skin_structure_strength = previous.skin_structure_strength;
     it->second.nr_requested_auto_mask = previous.auto_mask;
     ++it->second.nr_request_revision;
+    const auto signal = hdr_pipeline_nr_signals.at(id);
+    signal->raise(true);
     return true;
   }
 
@@ -211,6 +246,7 @@ namespace video {
 
     std::lock_guard lock { hdr_pipeline_status_mutex };
     hdr_pipeline_statuses.erase(id);
+    hdr_pipeline_nr_signals.erase(id);
   }
 
   std::vector<hdr_pipeline_status_t>
@@ -640,8 +676,8 @@ namespace video {
 
     avcodec_encode_session_t(avcodec_encode_session_t &&other) noexcept = default;
     ~avcodec_encode_session_t() {
-      // Flush any remaining frames in the encoder
-      if (avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
+      // Flush any remaining frames in the encoder if the encoder started up (frame num > 0)
+      if (avcodec_ctx && avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
         packet_raw_avcodec pkt;
         while (avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet) == 0);
       }
@@ -672,6 +708,16 @@ namespace video {
     convert(platf::img_t &img) override {
       if (!device) return -1;
       return device->convert(img);
+    }
+
+    std::shared_ptr<safe::signal_t>
+    nr_change_event() override {
+      return device ? device->nr_change_event() : nullptr;
+    }
+
+    void
+    apply_nr_change() override {
+      if (device) device->apply_nr_change();
     }
 
     void
@@ -875,6 +921,16 @@ namespace video {
       return device->convert(img);
     }
 
+    std::shared_ptr<safe::signal_t>
+    nr_change_event() override {
+      return device ? device->nr_change_event() : nullptr;
+    }
+
+    void
+    apply_nr_change() override {
+      if (device) device->apply_nr_change();
+    }
+
     void
     request_idr_frame() override {
       force_idr = true;
@@ -1047,6 +1103,16 @@ namespace video {
       return device->convert(img);
     }
 
+    std::shared_ptr<safe::signal_t>
+    nr_change_event() override {
+      return device ? device->nr_change_event() : nullptr;
+    }
+
+    void
+    apply_nr_change() override {
+      if (device) device->apply_nr_change();
+    }
+
     void
     request_idr_frame() override {
       force_idr = true;
@@ -1126,6 +1192,16 @@ namespace video {
       return result;
     }
 
+    bool
+    has_pending_output() const {
+      return device && device->amf && device->amf->has_pending_output();
+    }
+
+    amf::amf_encoded_frame
+    receive_frame() {
+      return device && device->amf ? device->amf->receive_frame() : amf::amf_encoded_frame {};
+    }
+
     void
     track_frame_timestamp(
       uint64_t frame_index,
@@ -1167,6 +1243,7 @@ namespace video {
   struct sync_session_t {
     sync_session_ctx_t *ctx;
     std::unique_ptr<encode_session_t> session;
+    std::shared_ptr<safe::signal_t> nr_change_event;
   };
 
   using encode_session_ctx_queue_t = safe::queue_t<sync_session_ctx_t>;
@@ -1771,6 +1848,7 @@ namespace video {
   int active_av1_mode;
   bool last_encoder_probe_supported_ref_frames_invalidation = false;
   std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec = {};
+  std::array<bool, 3> last_encoder_probe_supported_dynamic_range_for_codec = {};
   probe_result_t last_encoder_probe_result {
     probe_error_e::none,
     "Encoder probe succeeded.",
@@ -1809,6 +1887,14 @@ namespace video {
 
   void
   reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config) {
+#ifdef _WIN32
+    // Windows captures DXGI textures and system memory only (platf::display): another memory type, such as the Vulkan encoder's, answers at once and would
+    // only wait through the retries below (backoff sleeps in every encoder probe).
+    if (type != platf::mem_type_e::dxgi && type != platf::mem_type_e::system) {
+      disp.reset();
+      return;
+    }
+#endif
     // Retry a few times with backoff, in case we still get an error on reinitialization
     for (int x = 1; x <= reset_display_max_attempts; ++x) {
       disp.reset();
@@ -2240,8 +2326,7 @@ namespace video {
                 continue;
               }
 
-              while (capture_ctx->images->peek()) {
-                capture_ctx->images->pop();
+              while (capture_ctx->images->try_pop()) {
               }
 
               ++capture_ctx;
@@ -2643,20 +2728,11 @@ namespace video {
   }
 
   int
-  encode_amf(
-    int64_t frame_nr,
+  emit_amf_output(
+    amf::amf_encoded_frame encoded_frame,
     amf_encode_session_t &session,
     safe::mail_raw_t::queue_t<packet_t> &packets,
-    void *channel_data,
-    std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
-    std::optional<platf::frame_pipeline_trace_t> pipeline_trace) {
-    const auto submitted_frame_index = static_cast<uint64_t>(frame_nr);
-    if (pipeline_trace) {
-      pipeline_trace->encode_submit = std::chrono::steady_clock::now();
-    }
-    session.track_frame_timestamp(submitted_frame_index, frame_timestamp, std::move(pipeline_trace));
-
-    auto encoded_frame = session.encode_frame(frame_nr);
+    void *channel_data) {
     if (encoded_frame.fatal) {
       // Encoder is in unrecoverable state (device lost or repeated failures);
       // propagate fatal so the session reinitializes instead of silently
@@ -2665,21 +2741,8 @@ namespace video {
       return -1;
     }
     if (encoded_frame.data.empty()) {
-      if (encoded_frame.frame_index == static_cast<uint64_t>(frame_nr)) {
-        BOOST_LOG(debug) << "AMF: frame " << frame_nr << " buffered, waiting for more input";
-        return 0;
-      }
       BOOST_LOG(error) << "AMF returned empty packet";
       return -1;
-    }
-
-    if (encoded_frame.frame_index > static_cast<uint64_t>(frame_nr)) {
-      // AMF returned a frame from the future — truly unexpected
-      BOOST_LOG(error) << "AMF frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
-    }
-    else if (encoded_frame.frame_index < static_cast<uint64_t>(frame_nr)) {
-      // Normal pipeline latency: encoder buffered one frame and is returning a previous frame
-      BOOST_LOG(debug) << "AMF pipeline lag: submitted " << frame_nr << ", got " << encoded_frame.frame_index;
     }
 
     // AMF may return an older frame than the one submitted; the RPU splice
@@ -2699,6 +2762,55 @@ namespace video {
     packets->raise(std::move(packet));
 
     return 0;
+  }
+
+  int
+  collect_amf_outputs(encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data) {
+    auto amf_session = dynamic_cast<amf_encode_session_t *>(&session);
+    if (!amf_session) return 0;
+
+    // Bound each pass so control events and fresh capture are serviced even if
+    // pre-analysis/multi-HW produces a batch of outputs. Never query an idle encoder.
+    constexpr int max_outputs_per_pass = 32;
+    for (int output = 0; output < max_outputs_per_pass && amf_session->has_pending_output(); ++output) {
+      auto frame = amf_session->receive_frame();
+      if (frame.fatal) return emit_amf_output(std::move(frame), *amf_session, packets, channel_data);
+      if (frame.data.empty()) break;
+      if (emit_amf_output(std::move(frame), *amf_session, packets, channel_data)) return -1;
+    }
+    return 0;
+  }
+
+  int
+  encode_amf(
+    int64_t frame_nr,
+    amf_encode_session_t &session,
+    safe::mail_raw_t::queue_t<packet_t> &packets,
+    void *channel_data,
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
+    std::optional<platf::frame_pipeline_trace_t> pipeline_trace) {
+    const auto submitted_frame_index = static_cast<uint64_t>(frame_nr);
+    if (pipeline_trace) {
+      pipeline_trace->encode_submit = std::chrono::steady_clock::now();
+    }
+    session.track_frame_timestamp(submitted_frame_index, frame_timestamp, std::move(pipeline_trace));
+
+    auto encoded_frame = session.encode_frame(frame_nr);
+    if (encoded_frame.fatal) return emit_amf_output(std::move(encoded_frame), session, packets, channel_data);
+    if (encoded_frame.data.empty()) {
+      if (encoded_frame.frame_index != submitted_frame_index) return -1;
+      BOOST_LOG(debug) << "AMF: frame " << frame_nr << " buffered, waiting for more input";
+    }
+    else {
+      if (encoded_frame.frame_index > submitted_frame_index) {
+        BOOST_LOG(error) << "AMF frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
+      }
+      else if (encoded_frame.frame_index < submitted_frame_index) {
+        BOOST_LOG(debug) << "AMF pipeline lag: submitted " << frame_nr << ", got " << encoded_frame.frame_index;
+      }
+      if (emit_amf_output(std::move(encoded_frame), session, packets, channel_data)) return -1;
+    }
+    return collect_amf_outputs(session, packets, channel_data);
   }
 
   int
@@ -3565,6 +3677,15 @@ namespace video {
       return;
     }
 
+    auto nr_change_event = session->nr_change_event();
+    auto apply_pending_nr_change = [&nr_change_event, &session]() {
+      if (nr_change_event && nr_change_event->peek()) {
+        nr_change_event->pop(0ms);
+        session->apply_nr_change();
+      }
+    };
+    apply_pending_nr_change();
+
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
     // we will complete the encoder teardown in a separate thread if supported.
     // This will move expensive processing off the encoder thread to allow us
@@ -3629,24 +3750,43 @@ namespace video {
 
     using image_pop_result_t = decltype(images->pop(0ms));
     const auto input_activity_poll_interval = std::chrono::duration<double, std::milli> { 5ms };
+    const auto amf_output_poll_interval = std::chrono::duration<double, std::milli> { 1ms };
+    bool amf_output_failed = false;
+    auto has_amf_output = [&]() {
+      auto amf_session = dynamic_cast<amf_encode_session_t *>(session.get());
+      return amf_session && amf_session->has_pending_output();
+    };
     auto pop_image_interruptible = [&](const std::chrono::duration<double, std::milli> &wait_time, bool allow_input_preemption) -> image_pop_result_t {
-      if (!allow_input_preemption || wait_time <= input_activity_poll_interval) {
+      if (!has_amf_output() && (!allow_input_preemption || wait_time <= input_activity_poll_interval)) {
         return images->pop(wait_time);
       }
 
-      auto remaining_wait = wait_time;
-      while (images->running() && remaining_wait > 0ms) {
-        auto slice_wait = std::min(remaining_wait, input_activity_poll_interval);
+      // Query time counts toward the capture wait, rather than extending the
+      // repeat-frame cadence on every pass. The session may be replaced by a
+      // bitrate update, so always consult the current encoder.
+      const auto deadline = std::chrono::steady_clock::now() + wait_time;
+      while (images->running() && !shutdown_event->peek() && !reinit_event.peek()) {
+        if (collect_amf_outputs(*session, packets, channel_data)) {
+          amf_output_failed = true;
+          return {};
+        }
+        const auto remaining_wait = std::chrono::duration<double, std::milli> { deadline - std::chrono::steady_clock::now() };
+        if (remaining_wait <= 0ms) return images->pop(0ms);
+        auto slice_wait = remaining_wait;
+        if (has_amf_output()) {
+          slice_wait = std::min(slice_wait, amf_output_poll_interval);
+        }
+        else if (allow_input_preemption) {
+          slice_wait = std::min(slice_wait, input_activity_poll_interval);
+        }
         if (auto img = images->pop(slice_wait)) {
           return img;
         }
 
         consume_input_activity();
-        if (std::chrono::steady_clock::now() < input_boost_until) {
+        if (allow_input_preemption && std::chrono::steady_clock::now() < input_boost_until) {
           return {};
         }
-
-        remaining_wait -= slice_wait;
       }
 
       return {};
@@ -3691,6 +3831,8 @@ namespace video {
         idr_events->pop();
       }
 
+      apply_pending_nr_change();
+
       const auto blank_transition = blank_edge.update(blank_output::enabled());
       switch (blank_transition) {
         case blank_output::transition_e::entered: {
@@ -3724,6 +3866,11 @@ namespace video {
 
       if (requested_idr_frame) {
         session->request_idr_frame();
+      }
+
+      if (collect_amf_outputs(*session, packets, channel_data)) {
+        BOOST_LOG(error) << "Could not collect AMF output"sv;
+        break;
       }
 
       consume_input_activity();
@@ -3777,6 +3924,12 @@ namespace video {
           break;
         }
       }
+
+      if (amf_output_failed) {
+        BOOST_LOG(error) << "Could not collect AMF output"sv;
+        break;
+      }
+      if (shutdown_event->peek() || (reinit_event.peek() && frame_nr > 1)) break;
 
       consume_input_activity();
       input_boost_active = input_activity_boost_policy.useful && std::chrono::steady_clock::now() < input_boost_until;
@@ -3960,6 +4113,7 @@ namespace video {
     if (!session) {
       return std::nullopt;
     }
+    encode_session.nr_change_event = session->nr_change_event();
 
     // The encode colorspace is fully determined by the client config and the
     // display's HDR state — building a throwaway encode device here used to
@@ -3980,6 +4134,10 @@ namespace video {
     ctx.hdr_events->raise(std::move(hdr_info));
 
     // Load the initial image to prepare for encoding
+    if (encode_session.nr_change_event && encode_session.nr_change_event->peek()) {
+      encode_session.nr_change_event->pop(0ms);
+    }
+    session->apply_nr_change();
     if (session->convert(img)) {
       BOOST_LOG(error) << "Could not convert initial image"sv;
       return std::nullopt;
@@ -4138,6 +4296,13 @@ namespace video {
             ctx->idr_events->pop();
           }
 
+          bool nr_change_pending = false;
+          if (pos->nr_change_event && pos->nr_change_event->peek()) {
+            pos->nr_change_event->pop(0ms);
+            pos->session->apply_nr_change();
+            nr_change_pending = true;
+          }
+
           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
           std::optional<platf::frame_pipeline_trace_t> pipeline_trace;
           if (img) {
@@ -4152,7 +4317,7 @@ namespace video {
             pipeline_trace->convert_begin = std::chrono::steady_clock::now();
           }
 
-          if (frame_captured && pos->session->convert(*img)) {
+          if ((frame_captured || nr_change_pending) && img && pos->session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             ctx->shutdown_event->raise(true);
 
@@ -4583,12 +4748,29 @@ namespace video {
     return -1;
   }
 
+  /// The encoder the previous process of this install was probing when it ended (src/encoder_probe_guard.h), read once per process.
+  static const std::string &
+  interrupted_probe_of_previous_process() {
+    static const std::string name = encoder_probe_guard::take_interrupted(platf::appdata());
+    return name;
+  }
+
   bool
   validate_encoder(
     encoder_t &encoder,
     bool expect_failure,
     const std::optional<std::string> &probe_capture_override,
     const std::string &probe_display_name) {
+    // The previous start ended inside the probe of this encoder (a crash in the graphics driver): leave it out for this process, so the start gets through and
+    // the other encoders run. An encoder the person asked for is not held back.
+    // The marker of the previous process is read first, on every path: the marker written below would
+    // otherwise replace it before it was ever read, and the next start would walk into the same crash again.
+    const auto &interrupted_by_previous = interrupted_probe_of_previous_process();
+    if (encoder_probe_guard::should_skip(interrupted_by_previous, std::string { encoder.name }, config::video.encoder, false)) {
+      BOOST_LOG(warning) << "Skipping encoder ["sv << encoder.name << "]: the previous start ended while it was being probed; it is tried again at the next start"sv;
+      return false;
+    }
+    const encoder_probe_guard::scope_t probe_marker { platf::appdata(), std::string { encoder.name } };
     std::shared_ptr<platf::display_t> disp;
     const auto configured_capture_backend = config::video.capture;
 
@@ -4812,6 +4994,31 @@ namespace video {
     return true;
   }
 
+  void
+  reset_encoder_probe_results() {
+    last_encoder_probe_supported_ref_frames_invalidation = false;
+    last_encoder_probe_supported_yuv444_for_codec = {};
+    last_encoder_probe_supported_dynamic_range_for_codec = {};
+  }
+
+  void
+  record_encoder_probe_results(const encoder_t &encoder) {
+    last_encoder_probe_supported_ref_frames_invalidation = supports_ref_frame_invalidation(
+      encoder.name, (encoder.flags & REF_FRAMES_INVALIDATION) != 0, config::video.amd.amd_ltr_frames);
+    last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
+                                                       encoder.h264[encoder_t::YUV444];
+    last_encoder_probe_supported_yuv444_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
+                                                       encoder.hevc[encoder_t::YUV444];
+    last_encoder_probe_supported_yuv444_for_codec[2] = encoder.av1[encoder_t::PASSED] &&
+                                                       encoder.av1[encoder_t::YUV444];
+    last_encoder_probe_supported_dynamic_range_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
+                                                              encoder.h264[encoder_t::DYNAMIC_RANGE];
+    last_encoder_probe_supported_dynamic_range_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
+                                                              encoder.hevc[encoder_t::DYNAMIC_RANGE];
+    last_encoder_probe_supported_dynamic_range_for_codec[2] = encoder.av1[encoder_t::PASSED] &&
+                                                              encoder.av1[encoder_t::DYNAMIC_RANGE];
+  }
+
   int
   probe_encoders(std::optional<probe_target_t> target) {
     last_encoder_probe_result = {
@@ -4910,7 +5117,7 @@ namespace video {
     active_encoder_for_status.store(nullptr, std::memory_order_release);
     active_hevc_mode = config::video.hevc_mode;
     active_av1_mode = config::video.av1_mode;
-    last_encoder_probe_supported_ref_frames_invalidation = false;
+    reset_encoder_probe_results();
 
     auto adjust_encoder_constraints = [&](encoder_t *encoder) {
       // If we can't satisfy both the encoder and codec requirement, prefer the encoder over codec support
@@ -5068,13 +5275,7 @@ namespace video {
     auto &encoder = *chosen_encoder;
     active_encoder_for_status.store(chosen_encoder, std::memory_order_release);
 
-    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
-    last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
-                                                       encoder.h264[encoder_t::YUV444];
-    last_encoder_probe_supported_yuv444_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
-                                                       encoder.hevc[encoder_t::YUV444];
-    last_encoder_probe_supported_yuv444_for_codec[2] = encoder.av1[encoder_t::PASSED] &&
-                                                       encoder.av1[encoder_t::YUV444];
+    record_encoder_probe_results(encoder);
 
     BOOST_LOG(debug) << "------  h264 ------"sv;
     for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {

@@ -147,8 +147,70 @@ TEST_F(ImageEnhancementConfigTest, MaintenanceSurvivesRestartAndRequiresItsOwner
   store = std::make_unique<image_enhancement::manager_t>(root / "hdr.json", root / "tools", catalog());
   ASSERT_TRUE(store->initialize());
   EXPECT_TRUE(store->status()["maintenance"]);
+  EXPECT_EQ(store->status()["maintenance_component"], image_enhancement::NVIDIA_RTX_VIDEO_BACKEND);
+  EXPECT_EQ(store->recover_maintenance(image_enhancement::NVIDIA_DLSSNR_BACKEND).status, 409);
   EXPECT_EQ(store->finish_maintenance(image_enhancement::NVIDIA_RTX_VIDEO_BACKEND, operation).status, 200);
   EXPECT_FALSE(store->status()["maintenance"]);
+  EXPECT_EQ(store->status()["maintenance_component"], "");
+}
+
+TEST_F(ImageEnhancementConfigTest, MaintenanceCannotBeInspectedOrReleasedByAnotherComponent) {
+  for (const auto owner : { image_enhancement::NVIDIA_RTX_VIDEO_BACKEND, image_enhancement::NVIDIA_DLSSNR_BACKEND }) {
+    const auto other = owner == image_enhancement::NVIDIA_RTX_VIDEO_BACKEND ?
+                         image_enhancement::NVIDIA_DLSSNR_BACKEND : image_enhancement::NVIDIA_RTX_VIDEO_BACKEND;
+    std::string operation;
+    ASSERT_EQ(store->begin_maintenance(owner, operation).status, 200);
+    const auto journal = image_enhancement::read_json_document(store->maintenance_path());
+    EXPECT_EQ(store->status()["maintenance_component"], owner);
+    EXPECT_EQ(store->verify_maintenance(other, operation).status, 409);
+    std::string inspected = "unchanged";
+    EXPECT_EQ(store->inspect_maintenance(other, inspected).status, 409);
+    EXPECT_EQ(inspected, "unchanged");
+    EXPECT_EQ(store->finish_maintenance(other, operation).status, 409);
+    EXPECT_EQ(store->recover_maintenance(other).status, 409);
+    EXPECT_EQ(image_enhancement::read_json_document(store->maintenance_path()), journal);
+    EXPECT_TRUE(store->status()["maintenance"]);
+    EXPECT_EQ(store->status()["maintenance_component"], owner);
+    EXPECT_EQ(store->verify_maintenance(owner, operation).status, 200);
+    ASSERT_EQ(store->inspect_maintenance(owner, inspected).status, 200);
+    EXPECT_EQ(inspected, operation);
+    ASSERT_EQ(store->recover_maintenance(owner).status, 200);
+    EXPECT_FALSE(store->status()["maintenance"]);
+    EXPECT_EQ(store->status()["maintenance_component"], "");
+    EXPECT_FALSE(std::filesystem::exists(store->maintenance_path()));
+  }
+}
+
+TEST_F(ImageEnhancementConfigTest, RecoveryPreservesJournalAndBackupWhenOwnerIsUnknown) {
+  create_nr_fixture();
+  const auto backup = root / "tools/hdr_enhanced/nvidia_dlssnr/pending-runtime";
+  std::filesystem::create_directory(backup);
+  const auto saved_runtime = backup / "nvngx_dlssnr.dll";
+  std::ofstream(saved_runtime) << "previous runtime";
+  for (const auto &journal : {
+         std::string { "{broken" },
+         nlohmann::json { { "operation_id", "interrupted" } }.dump(),
+         nlohmann::json { { "operation_id", "interrupted" }, { "component_id", "unknown" } }.dump(),
+       }) {
+    std::ofstream(store->maintenance_path(), std::ios::trunc) << journal;
+    store.reset();
+    store = std::make_unique<image_enhancement::manager_t>(root / "hdr.json", root / "tools", catalog());
+    ASSERT_TRUE(store->initialize());
+    EXPECT_TRUE(store->status()["maintenance"]);
+    EXPECT_EQ(store->status()["maintenance_component"], "");
+    for (const auto component : { image_enhancement::NVIDIA_RTX_VIDEO_BACKEND, image_enhancement::NVIDIA_DLSSNR_BACKEND }) {
+      const auto result = store->recover_maintenance(component);
+      EXPECT_EQ(result.status, 409);
+      EXPECT_EQ(result.error, "hdr_maintenance_mismatch");
+      EXPECT_TRUE(store->status()["maintenance"]);
+      std::ifstream input(store->maintenance_path());
+      std::string persisted;
+      std::getline(input, persisted, '\0');
+      EXPECT_EQ(persisted, journal);
+      EXPECT_TRUE(std::filesystem::exists(saved_runtime));
+      EXPECT_TRUE(std::filesystem::exists(root / "tools/hdr_enhanced/nvidia_dlssnr/nvngx_dlssnr.dll"));
+    }
+  }
 }
 
 TEST_F(ImageEnhancementConfigTest, DeferredRemovalCompletesOnStartupAndPreservesOtherBackend) {
@@ -432,6 +494,13 @@ TEST(ImageEnhancementSettingsTest, RejectsPathsAndUnregisteredBackends) {
                                                 { "selected", { { "hdr", nullptr }, { "nr", "alkaidlab.nvidia_dlssnr" } } },
                                                 { "backends", { { "alkaidlab.nvidia_dlssnr", { { "version", "310-8" }, { "runtime_sha256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" } } } } } },
     settings));
+  EXPECT_FALSE(settings.nr_enabled);
+  auto document = image_enhancement::settings_json(settings);
+  document["nr_enabled"] = "yes";
+  EXPECT_FALSE(image_enhancement::parse_settings(document, settings));
+  document["nr_enabled"] = true;
+  ASSERT_TRUE(image_enhancement::parse_settings(document, settings));
+  EXPECT_TRUE(settings.nr_enabled);
 }
 
 TEST_F(ImageEnhancementConfigTest, V1ConfigurationMigratesToSchemaV2OnNextWrite) {
@@ -454,11 +523,13 @@ TEST_F(ImageEnhancementConfigTest, V1ConfigurationMigratesToSchemaV2OnNextWrite)
   EXPECT_EQ(document.at("schema_version"), 2);
   EXPECT_TRUE(document.contains("selected"));
   EXPECT_EQ(document.at("selected").at("hdr"), nullptr);
+  EXPECT_EQ(document.at("nr_enabled"), false);
 }
 
 TEST_F(ImageEnhancementConfigTest, NrComponentValidatesAgainstTheSettingsPinnedRuntime) {
   create_nr_fixture();
   image_enhancement::settings_t settings;
+  settings.nr_enabled = true;
   settings.selected_nr_backend = image_enhancement::NVIDIA_DLSSNR_BACKEND;
   settings.versions["alkaidlab.nvidia_dlssnr"] = "310-8";
   settings.runtime_pins["alkaidlab.nvidia_dlssnr"] = FIXTURE_DIGEST;
@@ -470,9 +541,30 @@ TEST_F(ImageEnhancementConfigTest, NrComponentValidatesAgainstTheSettingsPinnedR
   EXPECT_FALSE(store->acquire_selected(image_enhancement::backend_capability_e::hdr));
 }
 
+TEST_F(ImageEnhancementConfigTest, LegacyNrSelectionRequiresExplicitGlobalEnable) {
+  create_nr_fixture();
+  const auto id = std::string { image_enhancement::NVIDIA_DLSSNR_BACKEND };
+  auto document = image_enhancement::settings_json({});
+  document["selected"]["nr"] = id;
+  document["backends"][id] = { { "version", "310-8" }, { "runtime_sha256", FIXTURE_DIGEST } };
+  document.erase("nr_enabled");
+  std::ofstream(root / "hdr.json") << document;
+  ASSERT_TRUE(store->initialize());
+  EXPECT_FALSE(store->acquire_selected(image_enhancement::backend_capability_e::nr));
+  auto state = store->query();
+  state.settings.nr_enabled = true;
+  ASSERT_EQ(store->update(state.settings, state.etag).status, 200);
+  EXPECT_TRUE(store->acquire_selected(image_enhancement::backend_capability_e::nr));
+  state = store->query();
+  state.settings.nr_enabled = false;
+  ASSERT_EQ(store->update(state.settings, state.etag).status, 200);
+  EXPECT_FALSE(store->acquire_selected(image_enhancement::backend_capability_e::nr));
+}
+
 TEST_F(ImageEnhancementConfigTest, NrComponentRejectsAWrongPinnedRuntimeDigest) {
   create_nr_fixture();
   image_enhancement::settings_t settings;
+  settings.nr_enabled = true;
   settings.selected_nr_backend = image_enhancement::NVIDIA_DLSSNR_BACKEND;
   settings.versions["alkaidlab.nvidia_dlssnr"] = "310-8";
   settings.runtime_pins["alkaidlab.nvidia_dlssnr"] = std::string(64, 'a');
@@ -483,6 +575,7 @@ TEST_F(ImageEnhancementConfigTest, NrComponentRejectsAWrongPinnedRuntimeDigest) 
 TEST_F(ImageEnhancementConfigTest, NrComponentAcceptsAnUnpinnedRuntimeForTheRecord) {
   create_nr_fixture();
   image_enhancement::settings_t settings;
+  settings.nr_enabled = true;
   settings.selected_nr_backend = image_enhancement::NVIDIA_DLSSNR_BACKEND;
   settings.versions["alkaidlab.nvidia_dlssnr"] = "310-8";
   ASSERT_EQ(store->update(settings, store->query().etag).status, 200);
@@ -496,6 +589,7 @@ TEST_F(ImageEnhancementConfigTest, BothCapabilitySlotsCanHoldSelectionsAtOnce) {
   ASSERT_EQ(store->update(trusted_fixture(), store->query().etag).status, 200);
   create_nr_fixture();
   auto state = store->query();
+  state.settings.nr_enabled = true;
   state.settings.selected_nr_backend = image_enhancement::NVIDIA_DLSSNR_BACKEND;
   state.settings.versions["alkaidlab.nvidia_dlssnr"] = "310-8";
   state.settings.runtime_pins["alkaidlab.nvidia_dlssnr"] = FIXTURE_DIGEST;
