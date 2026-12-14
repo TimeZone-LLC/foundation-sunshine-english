@@ -241,6 +241,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/input.h"
         "${CMAKE_SOURCE_DIR}/src/input_activity.cpp"
         "${CMAKE_SOURCE_DIR}/src/input_activity.h"
+        "${CMAKE_SOURCE_DIR}/src/pen_barrel_roll.h"
         "${CMAKE_SOURCE_DIR}/src/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio.h"
         "${CMAKE_SOURCE_DIR}/src/mic_mixer.cpp"

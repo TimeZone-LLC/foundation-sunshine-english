@@ -181,6 +181,7 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/win_dark_mode.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/win_dark_mode.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/input.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/unicode_input.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/gamepad_driver_policy.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/virtualhid_gamepad.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/virtualhid_gamepad.h"

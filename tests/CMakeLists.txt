@@ -460,6 +460,30 @@ if (WIN32)
 endif ()
 add_test(NAME fec_policy_unit_tests COMMAND fec_policy_unit_tests)
 
+add_executable(pen_barrel_roll_unit_tests
+        ${CMAKE_SOURCE_DIR}/tests/unit/test_pen_barrel_roll.cpp)
+target_include_directories(pen_barrel_roll_unit_tests PRIVATE
+        "${CMAKE_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/third-party")
+target_link_libraries(pen_barrel_roll_unit_tests gtest_main)
+target_compile_options(pen_barrel_roll_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+set_target_properties(pen_barrel_roll_unit_tests PROPERTIES CXX_STANDARD 23)
+if (WIN32)
+    set_target_properties(pen_barrel_roll_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
+endif ()
+add_test(NAME pen_barrel_roll_unit_tests COMMAND pen_barrel_roll_unit_tests)
+
+add_executable(unicode_input_unit_tests
+        ${CMAKE_SOURCE_DIR}/tests/unit/platform/windows/test_unicode_input.cpp)
+target_include_directories(unicode_input_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(unicode_input_unit_tests gtest_main)
+target_compile_options(unicode_input_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+set_target_properties(unicode_input_unit_tests PROPERTIES CXX_STANDARD 23)
+if (WIN32)
+    set_target_properties(unicode_input_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
+endif ()
+add_test(NAME unicode_input_unit_tests COMMAND unicode_input_unit_tests)
+
 add_executable(fec_coder_cache_unit_tests
         ${CMAKE_SOURCE_DIR}/tests/unit/test_fec_coder_cache.cpp)
 target_include_directories(fec_coder_cache_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
