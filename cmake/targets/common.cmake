@@ -97,7 +97,8 @@ if(BUILD_WEB_UI)
         endif()
 
         set(NPM_COMMAND cmd /C)
-        set(NPM_PATH "PATH=${NPM_DIRECTORY};$ENV{PATH}")
+        # Semicolons would split this argument into a list; $<SEMICOLON> keeps PATH whole.
+        string(REPLACE ";" "$<SEMICOLON>" NPM_PATH "PATH=${NPM_DIRECTORY};$ENV{PATH}")
     else()
         set(NPM_COMMAND)
         set(NPM_PATH "PATH=$ENV{PATH}")
@@ -114,7 +115,6 @@ if(BUILD_WEB_UI)
             COMMENT "Installing NPM Dependencies and Building the Web UI"
             COMMAND "${CMAKE_COMMAND}" -E env "${NPM_PATH}" ${NPM_COMMAND} "${NPM}" install ${NPM_INSTALL_FLAGS}
             COMMAND "${CMAKE_COMMAND}" -E env "${NPM_PATH}" "SUNSHINE_BUILD_HOMEBREW=${NPM_BUILD_HOMEBREW}" "SUNSHINE_SOURCE_ASSETS_DIR=${NPM_SOURCE_ASSETS_DIR}" "SUNSHINE_ASSETS_DIR=${NPM_ASSETS_DIR}" ${NPM_COMMAND} "${NPM}" run build  # cmake-lint: disable=C0301
-            COMMAND_EXPAND_LISTS
             VERBATIM)
 endif()
 
