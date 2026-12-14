@@ -313,6 +313,12 @@ namespace util {
     return hex_vec(std::begin(c), std::end(c), rev);
   }
 
+  /**
+   * @brief Decode hexadecimal text into an object's byte representation.
+   *
+   * Digits beyond the size of the object are ignored, keeping the low-order bytes.
+   * An odd number of digits is read as if it had a leading zero.
+   */
   template <class T>
   T
   from_hex(const std::string_view &hex, bool rev = false) {
@@ -334,7 +340,8 @@ namespace util {
       return true;
     };
 
-    auto buf_size = std::count_if(std::begin(hex), std::end(hex), is_convertable) / 2;
+    auto digits_left = std::count_if(std::begin(hex), std::end(hex), is_convertable);
+    auto buf_size = std::min<std::size_t>((digits_left + 1) / 2, sizeof(T));
     auto padding = sizeof(T) - buf_size;
 
     const char *data = hex.data() + hex.size() - 1;
@@ -352,9 +359,14 @@ namespace util {
     std::for_each_n(buf, buf_size, [&](auto &el) {
       while (!is_convertable(*data)) { --data; }
       std::uint8_t ch_r = convert(*data--);
+      --digits_left;
 
-      while (!is_convertable(*data)) { --data; }
-      std::uint8_t ch_l = convert(*data--);
+      std::uint8_t ch_l = 0;
+      if (digits_left > 0) {
+        while (!is_convertable(*data)) { --data; }
+        ch_l = convert(*data--);
+        --digits_left;
+      }
 
       el = (ch_l << 4) | ch_r;
     });

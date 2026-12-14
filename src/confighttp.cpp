@@ -616,21 +616,25 @@ namespace confighttp {
       auto relPath = fs::relative(filePath, webDirPath);
       // get the mime type from the file extension mime_types map
       // remove the leading period from the extension
-      auto mimeType = mime_types.find(relPath.extension().string().substr(1));
-      // check if the extension is in the map at the x position
-      if (mimeType != mime_types.end()) {
-        // if it is, set the content type to the mime type
-        SimpleWeb::CaseInsensitiveMultimap headers;
-        headers.emplace("Content-Type", mimeType->second);
-        std::ifstream in(filePath, std::ios::binary);
-        if (!in.is_open()) {
-          BOOST_LOG(error) << "Failed to open Web UI asset: " << file_handler::path_to_utf8(filePath);
-          response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
-          return;
-        }
-        response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+      const auto extension = relPath.extension().string();
+      auto mimeType = mime_types.find(extension.empty() ? "" : extension.substr(1));
+      if (mimeType == mime_types.end()) {
+        // Do not serve unmapped extensions; respond 404 immediately instead of leaving the
+        // connection open until the content timeout.
+        SimpleWeb::CaseInsensitiveMultimap missing_headers;
+        missing_headers.emplace("Cache-Control", "no-store");
+        response->write(SimpleWeb::StatusCode::client_error_not_found, "", missing_headers);
+        return;
       }
-      // do not return any file if the type is not in the map
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", mimeType->second);
+      std::ifstream in(filePath, std::ios::binary);
+      if (!in.is_open()) {
+        BOOST_LOG(error) << "Failed to open Web UI asset: " << file_handler::path_to_utf8(filePath);
+        response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+        return;
+      }
+      response->write(SimpleWeb::StatusCode::success_ok, in, headers);
     }
   }
 
@@ -2517,6 +2521,10 @@ namespace confighttp {
       pt::write_json(data, outputTree);
       response->write(data.str());
     });
+    // Every streaming session belongs to a paired client: end them before the pairings go
+    rtsp_stream::terminate_sessions_async(
+      stream::session::stop_reason_e::host_terminate,
+      boost::function<void()>([] {}));
     nvhttp::erase_all_clients();
     proc::proc.terminate();
     outputTree.put("status", true);
@@ -2551,8 +2559,12 @@ namespace confighttp {
         return;
       }
 
-      const bool removed = nvhttp::unpair_client(uuid);
+      const int result = nvhttp::unpair_client(uuid);
+      const bool removed = result == 1;
       outputTree.put("status", removed);
+      if (result < 0) {
+        outputTree.put("error", "Client state could not be saved; the client stays paired");
+      }
 
       if (removed && nvhttp::get_all_clients().empty()) {
         proc::proc.terminate();

@@ -251,9 +251,11 @@ set(PLATFORM_TARGET_FILES
         ${NVENC_SOURCES}
         ${AMF_SOURCES})
 
+# bcrypt: OpenSSL 4 static libcrypto seeds from BCryptGenRandom
 set(OPENSSL_LIBRARIES
         libssl.a
-        libcrypto.a)
+        libcrypto.a
+        bcrypt)
 
 list(PREPEND PLATFORM_LIBRARIES
         ${CURL_STATIC_LIBRARIES}

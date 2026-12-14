@@ -79,6 +79,29 @@ namespace nvhttp {
       std::vector<named_cert_t> named_devices;
     };
 
+    // True when the state file is absent or can be read back as JSON. A save after an unreadable
+    // existing file fails in the read phase and leaves the caller free to rebuild it, while a save
+    // after a healthy file fails in the write phase.
+    bool
+    state_file_readable() {
+      try {
+        const auto state_path = state_file_path();
+        if (!fs::exists(state_path)) {
+          return true;
+        }
+        std::ifstream state_file { state_path };
+        if (!state_file.is_open()) {
+          return false;
+        }
+        boost::property_tree::ptree probe;
+        boost::property_tree::read_json(state_file, probe);
+        return true;
+      }
+      catch (std::exception &) {
+        return false;
+      }
+    }
+
     struct conf_intern_t {
       std::string servercert;
       std::string pkey;
@@ -135,6 +158,9 @@ namespace nvhttp {
     static std::string notified_pairing_id;
     static std::mutex map_id_sess_mutex;
     static std::shared_mutex client_state_mutex;
+    // Serializes changes to the paired clients with their persistence, so a snapshot saved by
+    // unpair_client() cannot drop a change made by another thread in the meantime.
+    static std::recursive_mutex client_mutation_mutex;
     static pair_rate_limiter_t pair_rate_limit;
 
     static struct {
@@ -179,8 +205,8 @@ namespace nvhttp {
                        << ", PATH: " << request->path;
     }
 
-    void
-    save_state(bool preserve_existing = true) {
+    bool
+    save_state(bool preserve_existing = true, const client_t *snapshot = nullptr) {
       pt::ptree root;
       const auto state_path = state_file_path();
 
@@ -196,7 +222,7 @@ namespace nvhttp {
         }
         catch (std::exception &e) {
           BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
-          return;
+          return false;
         }
       }
 
@@ -204,15 +230,21 @@ namespace nvhttp {
 
       root.put("root.uniqueid", http::unique_id);
       pt::ptree named_cert_nodes;
-      {
-        std::shared_lock<std::shared_mutex> cl(client_state_mutex);
-        for (auto &named_cert : client_root.named_devices) {
+      const auto serialize_devices = [&named_cert_nodes](const client_t &state) {
+        for (const auto &named_cert : state.named_devices) {
           pt::ptree named_cert_node;
           named_cert_node.put("name"s, named_cert.name);
           named_cert_node.put("cert"s, named_cert.cert);
           named_cert_node.put("uuid"s, named_cert.uuid);
           named_cert_nodes.push_back(std::make_pair(""s, named_cert_node));
         }
+      };
+      if (snapshot) {
+        serialize_devices(*snapshot);
+      }
+      else {
+        std::shared_lock<std::shared_mutex> cl(client_state_mutex);
+        serialize_devices(client_root);
       }
       root.add_child("root.named_devices"s, named_cert_nodes);
 
@@ -229,8 +261,9 @@ namespace nvhttp {
       }
       catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
-        return;
+        return false;
       }
+      return true;
     }
 
     void
@@ -250,6 +283,7 @@ namespace nvhttp {
         return {};
       }
 
+      std::lock_guard mutation_lock { client_mutation_mutex };
       named_cert_t named_cert;
       named_cert.name = name;
       named_cert.cert = crypto::pem(certificate);
@@ -386,22 +420,33 @@ namespace nvhttp {
             return;
           }
 
-          pair_session_t sess;
+          auto make_session = [&]() {
+            pair_session_t sess;
 
-          sess.client.uniqueID = uniqID;
-          sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
-          sess.async_insert_pin.salt = get_arg(args, "salt");
-          sess.async_insert_pin.device_name = get_arg(args, "clientname", "Unnamed client");
-          sess.async_insert_pin.address = net::addr_to_normalized_string(request->remote_endpoint().address());
+            sess.client.uniqueID = uniqID;
+            sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
+            sess.async_insert_pin.salt = get_arg(args, "salt");
+            sess.async_insert_pin.device_name = get_arg(args, "clientname", "Unnamed client");
+            sess.async_insert_pin.address = net::addr_to_normalized_string(request->remote_endpoint().address());
 
-          BOOST_LOG(verbose) << "Client cert: " << sess.client.cert.substr(0, 100) << "...";
+            BOOST_LOG(verbose) << "Client cert: " << sess.client.cert.substr(0, 100) << "...";
+            return sess;
+          };
+
+          auto sess = make_session();
           const auto device_name = sess.async_insert_pin.device_name;
           const bool pin_stdin = config::sunshine.flags[config::flag::PIN_STDIN];
           const auto remote_addr = request->remote_endpoint().address();
           const auto nettype = net::from_address(remote_addr.to_string());
 
           std::string pairing_id;
-          switch (insert_pair_session(std::move(sess), pairing_id)) {
+          auto insert_result = insert_pair_session(std::move(sess), pairing_id);
+          if (insert_result == pair_session_insert_e::ALREADY_EXISTS && evict_abandoned_pair_session(uniqID)) {
+            // The previous handshake was abandoned mid-flight and cannot resume, so replace it
+            // with a fresh session and retry the insert once.
+            insert_result = insert_pair_session(make_session(), pairing_id);
+          }
+          switch (insert_result) {
             case pair_session_insert_e::ALREADY_EXISTS:
               tree.put("root.paired", 0);
               tree.put("root.<xmlattr>.status_code", 409);
@@ -594,6 +639,20 @@ namespace nvhttp {
     return pair_session_insert_e::ENTROPY_FAILURE;
   }
 
+  bool
+  evict_abandoned_pair_session(const std::string &unique_id) {
+    std::lock_guard lock { map_id_sess_mutex };
+    const auto sess_it = map_id_sess.find(unique_id);
+    if (sess_it == map_id_sess.end() || sess_it->second.last_phase == PAIR_PHASE::NONE) {
+      return false;
+    }
+
+    complete_pairing(sess_it->second, false);
+    map_id_sess.erase(sess_it);
+    update_pairing_notification_unlocked();
+    return true;
+  }
+
   void
   expire_pair_sessions(const std::chrono::steady_clock::time_point now) {
     std::lock_guard lock { map_id_sess_mutex };
@@ -669,6 +728,7 @@ namespace nvhttp {
 
     void
     load_state() {
+      std::lock_guard mutation_lock { client_mutation_mutex };
       const auto state_path = state_file_path();
       pt::ptree tree;
       try {
@@ -1104,6 +1164,7 @@ namespace nvhttp {
 
   void
   erase_all_clients() {
+    std::lock_guard mutation_lock { client_mutation_mutex };
     {
       std::unique_lock<std::shared_mutex> ul(client_state_mutex);
       client_root = client_t {};
@@ -1114,10 +1175,15 @@ namespace nvhttp {
 
   int
   unpair_client(std::string uuid) {
+    std::lock_guard mutation_lock { client_mutation_mutex };
     bool removed = false;
+    client_t candidate;
     {
-      std::unique_lock<std::shared_mutex> ul(client_state_mutex);
-      auto &devices = client_root.named_devices;
+      std::shared_lock<std::shared_mutex> lock(client_state_mutex);
+      candidate = client_root;
+    }
+    {
+      auto &devices = candidate.named_devices;
       for (auto it = devices.begin(); it != devices.end();) {
         if (it->uuid == uuid) {
           it = devices.erase(it);
@@ -1129,13 +1195,23 @@ namespace nvhttp {
       }
     }
 
-    save_state();
+    // The live client records stay untouched until the removal is persisted, so a client never
+    // disappears and then turns out to stay paired. An unreadable state file keeps its rebuild
+    // path; a write failure with a healthy file reports the failure and keeps the records.
+    if (removed && !save_state(true, &candidate)) {
+      if (state_file_readable()) {
+        BOOST_LOG(error) << "Couldn't save "sv << config::nvhttp.file_state << "; the client stays paired"sv;
+        return -1;
+      }
+      BOOST_LOG(warning) << "Couldn't save "sv << config::nvhttp.file_state << "; rebuilding it from scratch"sv;
+    }
     pairing::load_state();
     return removed;
   }
 
   bool
   rename_client(const std::string &uuid, const std::string &new_name) {
+    std::lock_guard mutation_lock { client_mutation_mutex };
     bool renamed = false;
     {
       std::unique_lock<std::shared_mutex> ul(client_state_mutex);

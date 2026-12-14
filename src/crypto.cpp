@@ -8,13 +8,14 @@
 
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <openssl/x509v3.h>
 
 namespace crypto {
   using asn1_string_t = util::safe_ptr<ASN1_STRING, ASN1_STRING_free>;
   constexpr char UNPAIRED_CERTIFICATE_ERROR[] = "Client certificate identity is not paired";
 
   cert_chain_t::cert_chain_t():
-      _certs {}, _cert_ctx { X509_STORE_CTX_new() } {}
+      _certs {} {}
   void
   cert_chain_t::add(x509_t &&cert) {
     x509_store_t x509_store { X509_STORE_new() };
@@ -60,19 +61,24 @@ namespace crypto {
   cert_chain_t::verify(x509_t::element_type *cert) {
     int err_code = 0;
     for (auto &[trusted_cert, x509_store] : _certs) {
-      auto fg = util::fail_guard([this]() {
-        X509_STORE_CTX_cleanup(_cert_ctx.get());
-      });
-
-      X509_STORE_CTX_init(_cert_ctx.get(), x509_store.get(), cert, nullptr);
-      X509_STORE_CTX_set_verify_cb(_cert_ctx.get(), openssl_verify_cb);
+      // One verification context per call: HTTPS handshakes verify client certificates on several threads at once,
+      // and a shared context lets one thread's X509_STORE_CTX_cleanup() free the verification parameters another
+      // thread is about to read. An X509_STORE_CTX is meant for a single verification.
+      x509_store_ctx_t verify_ctx { X509_STORE_CTX_new() };
+      if (!verify_ctx) {
+        return X509_verify_cert_error_string(X509_V_ERR_OUT_OF_MEM);
+      }
+      if (X509_STORE_CTX_init(verify_ctx.get(), x509_store.get(), cert, nullptr) != 1) {
+        return X509_verify_cert_error_string(X509_V_ERR_STORE_LOOKUP);
+      }
+      X509_STORE_CTX_set_verify_cb(verify_ctx.get(), openssl_verify_cb);
 
       // We don't care to validate the entire chain for the purposes of client auth.
       // Some versions of clients forked from Moonlight Embedded produce client certs
       // that OpenSSL doesn't detect as self-signed due to some X509v3 extensions.
-      X509_STORE_CTX_set_flags(_cert_ctx.get(), X509_V_FLAG_PARTIAL_CHAIN);
+      X509_STORE_CTX_set_flags(verify_ctx.get(), X509_V_FLAG_PARTIAL_CHAIN);
 
-      auto err = X509_verify_cert(_cert_ctx.get());
+      auto err = X509_verify_cert(verify_ctx.get());
 
       if (err == 1) {
         if (X509_cmp(trusted_cert.get(), cert) == 0) {
@@ -83,7 +89,7 @@ namespace crypto {
         continue;
       }
 
-      err_code = X509_STORE_CTX_get_error(_cert_ctx.get());
+      err_code = X509_STORE_CTX_get_error(verify_ctx.get());
 
       if (err_code != X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT && err_code != X509_V_ERR_INVALID_CA) {
         return X509_verify_cert_error_string(err_code);
@@ -505,7 +511,13 @@ namespace crypto {
     const ASN1_BIT_STRING *asn1 = nullptr;
     X509_get0_signature(&asn1, nullptr, x.get());
 
-    return { (const char *) asn1->data, (std::size_t) asn1->length };
+    // OpenSSL 4.0 made ASN1_STRING opaque; the accessors exist since 1.1.0 (ASN1_STRING_length() is deprecated in 4.1)
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    const auto length = ASN1_STRING_get_length(asn1);
+#else
+    const auto length = ASN1_STRING_length(asn1);
+#endif
+    return { (const char *) ASN1_STRING_get0_data(asn1), (std::size_t) length };
   }
 
   std::string
@@ -549,6 +561,39 @@ namespace crypto {
     return digest;
   }
 
+  /**
+   * @brief Check for a plain DNS host name: letters, digits, hyphens and dots, labels of 1 to 63 characters, at most 253 in all.
+   */
+  static bool
+  is_dns_host_name(std::string_view name) {
+    if (name.empty() || name.size() > 253) {
+      return false;
+    }
+    std::size_t label = 0;
+    char previous = '.';
+    for (const char c : name) {
+      if (c == '.') {
+        if (label == 0 || previous == '-') {
+          return false;
+        }
+        label = 0;
+      }
+      else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+        if (c == '-' && label == 0) {
+          return false;
+        }
+        if (++label > 63) {
+          return false;
+        }
+      }
+      else {
+        return false;
+      }
+      previous = c;
+    }
+    return label > 0 && previous != '-';
+  }
+
   creds_t
   gen_creds(const std::string_view &cn, std::uint32_t key_bits) {
     x509_t x509 { X509_new() };
@@ -584,12 +629,27 @@ namespace crypto {
 
     X509_set_pubkey(x509.get(), pkey.get());
 
-    auto name = X509_get_subject_name(x509.get());
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+    // OpenSSL 4.0 returns the subject of a certificate as const: build the name, then set it as subject and issuer (both copy it)
+    util::safe_ptr<X509_NAME, X509_NAME_free> name { X509_NAME_new() };
+    X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
       (const std::uint8_t *) cn.data(), cn.size(),
       -1, 0);
 
-    X509_set_issuer_name(x509.get(), name);
+    X509_set_subject_name(x509.get(), name.get());
+    X509_set_issuer_name(x509.get(), name.get());
+
+    // OpenSSL 4.0 no longer falls back to the common name when checking a host name, so a common name that is a DNS
+    // host name also goes into subjectAltName. Names with spaces, such as client and host names, get no extension.
+    if (is_dns_host_name(cn)) {
+      X509V3_CTX v3_context;
+      X509V3_set_ctx(&v3_context, x509.get(), x509.get(), nullptr, nullptr, 0);
+      const std::string alt_name = "DNS:" + std::string { cn };
+      if (auto *extension = X509V3_EXT_conf_nid(nullptr, &v3_context, NID_subject_alt_name, alt_name.c_str())) {
+        X509_add_ext(x509.get(), extension, -1);
+        X509_EXTENSION_free(extension);
+      }
+    }
+
     X509_sign(x509.get(), pkey.get(), EVP_sha256());
 
     return { pem(x509), pem(pkey) };

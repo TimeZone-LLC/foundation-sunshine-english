@@ -3,16 +3,20 @@
  * @brief Tests for cryptography helpers.
  */
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
+#include <openssl/x509v3.h>
 #include <gtest/gtest.h>
 
 #include "src/crypto.h"
@@ -154,6 +158,51 @@ TEST(CryptoX509, CertificateChainRequiresExactPairedIdentity) {
   EXPECT_NE(certificate_chain.verify_safe(derived_certificate.get()), nullptr);
 }
 
+TEST(CryptoX509, ChainVerifyIsSafeFromSeveralThreads) {
+  // cert_chain_t::verify() used one X509_STORE_CTX for every caller: one thread's cleanup freed the verification
+  // parameters another thread was about to read while clients connected in parallel.
+  auto creds = crypto::gen_creds("verify-test", 2048);
+  auto stored = crypto::x509(creds.x509);
+  auto probe = crypto::x509(creds.x509);
+  ASSERT_TRUE(stored);
+  ASSERT_TRUE(probe);
+
+  crypto::cert_chain_t chain;
+  chain.add(std::move(stored));
+
+  constexpr int threads = 8;
+  constexpr int rounds = 300;
+  std::atomic<int> failures { 0 };
+  std::vector<std::thread> workers;
+  for (int t = 0; t < threads; ++t) {
+    workers.emplace_back([&] {
+      for (int i = 0; i < rounds; ++i) {
+        if (chain.verify(probe.get()) != nullptr) {
+          ++failures;
+        }
+      }
+    });
+  }
+  for (auto &worker : workers) {
+    worker.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+}
+
+TEST(CryptoX509, HostNameCommonNameAlsoGetsASubjectAltName) {
+  // OpenSSL 4 no longer matches a host name against the common name, so a certificate made for "localhost" needs the alternative name
+  const auto host = crypto::x509(crypto::gen_creds("localhost", 2048).x509);
+  ASSERT_TRUE(host);
+  EXPECT_GE(X509_get_ext_by_NID(host.get(), NID_subject_alt_name, -1), 0);
+  // the names of paired clients and of the host are not host names: no extension
+  const auto client = crypto::x509(crypto::gen_creds("NVIDIA GameStream Client", 2048).x509);
+  ASSERT_TRUE(client);
+  EXPECT_LT(X509_get_ext_by_NID(client.get(), NID_subject_alt_name, -1), 0);
+  const auto odd = crypto::x509(crypto::gen_creds("bad-.name..example", 2048).x509);
+  ASSERT_TRUE(odd);
+  EXPECT_LT(X509_get_ext_by_NID(odd.get(), NID_subject_alt_name, -1), 0);
+}
+
 TEST(NvhttpPairing, ResolvesUuidForVerifiedPeerCertificate) {
   const auto credentials = crypto::gen_creds("paired-client", 2048);
   auto certificate = crypto::x509(credentials.x509);
@@ -186,6 +235,36 @@ TEST(NvhttpPairing, RePairingReplacesEquivalentCertificateIdentity) {
   EXPECT_EQ(clients.front().at("uuid").get<std::string>(), replacement_uuid);
   EXPECT_EQ(nvhttp::pairing::client_uuid_for_cert(certificate.get()), replacement_uuid);
   EXPECT_TRUE(nvhttp::pairing::test_support::add_authorized_client("invalid", "not a certificate").empty());
+  EXPECT_EQ(nvhttp::get_all_clients().size(), 1u);
+}
+
+TEST(NvhttpPairing, FailedUnpairPersistenceKeepsTheClientAndReportsFailure) {
+  const auto credentials = crypto::gen_creds("unpair-client", 2048);
+  auto certificate = crypto::x509(credentials.x509);
+  ASSERT_TRUE(certificate);
+
+  PairingStateGuard state { credentials.x509, "unpair-client-uuid" };
+  ASSERT_EQ(nvhttp::get_all_clients().size(), 1u);
+
+  // A read-only state file can still be read back but not rewritten: the write-failure branch of unpair_client.
+  std::error_code ec;
+  fs::permissions(state.state_file(), fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
+  ASSERT_FALSE(ec);
+  auto restore_permissions = util::fail_guard([&state]() {
+    std::error_code ignored;
+    fs::permissions(state.state_file(), fs::perms::owner_write, fs::perm_options::add, ignored);
+  });
+  if (std::ofstream probe { state.state_file(), std::ios::app }; probe.is_open()) {
+    GTEST_SKIP() << "the state file stays writable for this user";
+  }
+
+  EXPECT_EQ(nvhttp::unpair_client("unpair-client-uuid"), -1);
+  EXPECT_EQ(nvhttp::get_all_clients().size(), 1u);
+  EXPECT_EQ(nvhttp::pairing::client_uuid_for_cert(certificate.get()), "unpair-client-uuid");
+  EXPECT_EQ(nvhttp::pairing::verify_client_certificate(certificate.get(), true), nullptr);
+
+  // An unknown client still reports "not found" and changes nothing.
+  EXPECT_EQ(nvhttp::unpair_client("unknown"), 0);
   EXPECT_EQ(nvhttp::get_all_clients().size(), 1u);
 }
 

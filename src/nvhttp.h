@@ -181,6 +181,21 @@ namespace nvhttp {
   pair_session_insert_e
   insert_pair_session(pair_session_t sess, std::string &pairing_id);
 
+  /**
+   * @brief Evict an abandoned in-progress pairing session for a client.
+   *
+   * A fresh `getservercert` means the client abandoned its previous handshake: the phase
+   * machine never accepts `getservercert` twice for one session, so the old handshake cannot
+   * resume. Sessions still waiting for PIN approval (`last_phase == NONE`) are left untouched,
+   * so a stray `getservercert` cannot displace a pending approval. The evicted session is
+   * completed as failed, waking any PIN submitter waiting on it.
+   *
+   * @param unique_id Client-provided pairing-session identifier.
+   * @return `true` when an in-progress session was evicted.
+   */
+  bool
+  evict_abandoned_pair_session(const std::string &unique_id);
+
   void
   expire_pair_sessions(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
@@ -266,6 +281,9 @@ namespace nvhttp {
    * @examples
    * nvhttp::unpair_client("4D7BB2DD-5704-A405-B41C-891A022932E1");
    * @examples_end
+   * @return 1 when the client was removed (with an unreadable state file the file is rebuilt,
+   *         and 1 does not guarantee that rewrite succeeded), 0 when no client matched, and -1
+   *         when the state file is readable but could not be saved (the client stays paired).
    */
   int
   unpair_client(std::string uniqueid);

@@ -348,6 +348,12 @@ namespace config {
   parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string>
   parse_config(const std::string_view &file_content);
+  /**
+   * @brief Interpret a config value as a boolean, ignoring letter case.
+   * @param boolean Value to test; lowercased in place.
+   */
+  bool
+  to_bool(std::string &boolean);
 
   bool
   update_config(const std::map<std::string, std::string> &updates);

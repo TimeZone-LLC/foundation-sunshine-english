@@ -119,6 +119,22 @@ TEST(ConfigParse, ReadsStopOnLastVideoSession) {
   EXPECT_FALSE(missing.contains("stop_on_last_video_session"));
 }
 
+TEST(ConfigParse, ParsesBooleanValuesCaseInsensitively) {
+  const std::pair<std::string_view, bool> cases[] {
+    {"Enabled", true},
+    {"TRUE", true},
+    {"On", true},
+    {"Yes", true},
+    {"Disabled", false},
+    {"False", false},
+    {"OFF", false},
+  };
+  for (const auto &[setting, expected] : cases) {
+    std::string value {setting};
+    EXPECT_EQ(config::to_bool(value), expected) << setting;
+  }
+}
+
 TEST(ConfigParse, ClientSettingsAreNormalizedBeforePersistence) {
   temporary_clients_config_t temporary_config;
   constexpr auto expected = R"([{"name":"Display #1","uuid":"client-1"}])";

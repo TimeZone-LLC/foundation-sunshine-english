@@ -107,6 +107,18 @@ TEST(UtilityFromHexTests, ParseHexWithSeparators) {
   EXPECT_EQ(result, util::endian::big(std::uint32_t {0xDEADBEEF}));
 }
 
+TEST(UtilityFromHexTests, LongInputKeepsTheLowOrderBytes) {
+  EXPECT_EQ(util::from_hex<std::uint32_t>("123456789A"), util::endian::little(std::uint32_t {0x3456789A}));
+  EXPECT_EQ(util::from_hex<std::uint32_t>("123456789A", true), util::endian::big(std::uint32_t {0x3456789A}));
+}
+
+TEST(UtilityFromHexTests, OddDigitCountReadsTheLeadingDigitAsTheHighNibble) {
+  EXPECT_EQ(util::from_hex<std::uint32_t>("8"), util::endian::little(std::uint32_t {0x8}));
+  EXPECT_EQ(util::from_hex<std::uint16_t>("ABC"), util::endian::little(std::uint16_t {0xABC}));
+  EXPECT_EQ(util::from_hex<std::uint16_t>("ABC", true), util::endian::big(std::uint16_t {0xABC}));
+  EXPECT_EQ(util::from_hex<std::uint16_t>("1:2:3"), util::endian::little(std::uint16_t {0x123}));
+}
+
 TEST(UtilityFromHexVecTests, ParseHexStringToBytes) {
   const std::string result = util::from_hex_vec("DEADBEEF", true);
   ASSERT_EQ(result.size(), 4U);

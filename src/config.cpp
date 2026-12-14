@@ -1000,7 +1000,7 @@ namespace config {
 
   bool
   to_bool(std::string &boolean) {
-    std::for_each(std::begin(boolean), std::end(boolean), [](char ch) { return (char) std::tolower(ch); });
+    std::transform(std::begin(boolean), std::end(boolean), std::begin(boolean), [](unsigned char ch) { return (char) std::tolower(ch); });
 
     return boolean == "true"sv ||
            boolean == "yes"sv ||

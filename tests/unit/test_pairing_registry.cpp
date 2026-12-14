@@ -109,6 +109,49 @@ TEST_F(PairingRegistryTest, DuplicateUniqueIdIsRejected) {
   EXPECT_EQ(pending.front().name, "Original");
 }
 
+TEST_F(PairingRegistryTest, PendingApprovalIsNotEvictedByARetriedRequest) {
+  std::string pairing_id;
+  ASSERT_EQ(
+    nvhttp::insert_pair_session(pending_session("waiting", "Laptop", "192.0.2.10"), pairing_id),
+    nvhttp::pair_session_insert_e::ADDED
+  );
+
+  EXPECT_FALSE(nvhttp::evict_abandoned_pair_session("waiting"));
+  EXPECT_FALSE(nvhttp::evict_abandoned_pair_session("missing"));
+  const auto pending = nvhttp::get_pending_pairings();
+  ASSERT_EQ(pending.size(), 1);
+  EXPECT_EQ(pending.front().id, pairing_id);
+}
+
+TEST_F(PairingRegistryTest, AbandonedHandshakeIsReplacedAndItsWaiterFails) {
+  auto abandoned = pending_session("retry", "Laptop", "192.0.2.10");
+  abandoned.async_insert_pin.awaiting_approval = false;
+  abandoned.last_phase = nvhttp::PAIR_PHASE::GETSERVERCERT;
+  const auto completion = abandoned.completion;
+  std::string first_id;
+  ASSERT_EQ(nvhttp::insert_pair_session(std::move(abandoned), first_id), nvhttp::pair_session_insert_e::ADDED);
+
+  std::string rejected_id;
+  EXPECT_EQ(
+    nvhttp::insert_pair_session(pending_session("retry", "Laptop", "192.0.2.10"), rejected_id),
+    nvhttp::pair_session_insert_e::ALREADY_EXISTS
+  );
+
+  EXPECT_TRUE(nvhttp::evict_abandoned_pair_session("retry"));
+  ASSERT_TRUE(completion->result.has_value());
+  EXPECT_FALSE(*completion->result);
+
+  std::string second_id;
+  ASSERT_EQ(
+    nvhttp::insert_pair_session(pending_session("retry", "Laptop", "192.0.2.10"), second_id),
+    nvhttp::pair_session_insert_e::ADDED
+  );
+  EXPECT_NE(second_id, first_id);
+  const auto pending = nvhttp::get_pending_pairings();
+  ASSERT_EQ(pending.size(), 1);
+  EXPECT_EQ(pending.front().id, second_id);
+}
+
 TEST_F(PairingRegistryTest, StorageIsBoundedAndExpiredRequestsAreRemoved) {
   for (std::size_t index = 0; index < nvhttp::MAX_PENDING_PAIRING_SESSIONS; ++index) {
     std::string pairing_id;
