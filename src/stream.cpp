@@ -3953,7 +3953,12 @@ namespace stream {
           session->audio.peer.port(),
           session->localAddress,
         };
-        platf::send(send_info);
+        // The audio peer's port stays 0 until the client's audio ping arrives. Audio that is encoded before that has
+        // no destination: sending it floods the log with WSAEFAULT (10014) and gets no data to the client either way.
+        const bool peer_known = session->audio.peer.port() != 0;
+        if (peer_known) {
+          platf::send(send_info);
+        }
 
         auto &fec_packet = session->audio.fec_packet;
         // initialize the FEC header at the beginning of the FEC block
@@ -3980,7 +3985,9 @@ namespace stream {
               session->audio.peer.port(),
               session->localAddress,
             };
-            platf::send(send_info);
+            if (peer_known) {
+              platf::send(send_info);
+            }
             BOOST_LOG(verbose) << "Audio FEC ["sv << (sequenceNumber & ~(RTPA_DATA_SHARDS - 1)) << ' ' << x << "] ::  send..."sv;
           }
         }

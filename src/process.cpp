@@ -113,6 +113,28 @@ namespace proc {
     }
   }
 
+  // Convert the UTF-8 configuration path with the shared platform-aware helper
+  // before passing it to Boost.Filesystem. A narrow boost path on Windows is read
+  // in the ANSI code page, which corrupts a non-ASCII working directory.
+  boost::filesystem::path
+  boost_path_from_utf8(std::string_view path) {
+    const auto native_path = file_handler::path_from_utf8(path);
+#ifdef _WIN32
+    return boost::filesystem::path { native_path.wstring() };
+#else
+    return boost::filesystem::path { native_path.string() };
+#endif
+  }
+
+  std::string
+  boost_path_to_utf8(const boost::filesystem::path &path) {
+#ifdef _WIN32
+    return file_handler::path_to_utf8(std::filesystem::path { path.wstring() });
+#else
+    return file_handler::path_to_utf8(std::filesystem::path { path.string() });
+#endif
+  }
+
   boost::filesystem::path
   find_working_directory(const std::string &cmd, boost::process::v1::environment &env) {
     // Parse the raw command string into parts to get the actual command portion
@@ -140,16 +162,16 @@ namespace proc {
     }
 
     // If the cmd path is not an absolute path, resolve it using our PATH variable
-    boost::filesystem::path cmd_path(parts.at(0));
+    boost::filesystem::path cmd_path = boost_path_from_utf8(parts.at(0));
     if (!cmd_path.is_absolute()) {
-      cmd_path = boost::process::v1::search_path(parts.at(0));
+      cmd_path = boost::process::v1::search_path(cmd_path);
       if (cmd_path.empty()) {
         BOOST_LOG(error) << "Unable to find executable ["sv << parts.at(0) << "]. Is it in your PATH?"sv;
         return boost::filesystem::path();
       }
     }
 
-    BOOST_LOG(debug) << "Resolved target ["sv << parts.at(0) << "] to path ["sv << cmd_path << ']';
+    BOOST_LOG(debug) << "Resolved target ["sv << parts.at(0) << "] to path ["sv << boost_path_to_utf8(cmd_path) << ']';
 
     // Now that we have a complete path, we can just use parent_path()
     return cmd_path.parent_path();
@@ -265,7 +287,7 @@ namespace proc {
       const auto command = prepare_command(cmd.do_cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+                                              boost_path_from_utf8(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
       auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
 
@@ -301,8 +323,8 @@ namespace proc {
       const auto command = prepare_command(cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
-      BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
+                                              boost_path_from_utf8(_app.working_dir);
+      BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << boost_path_to_utf8(working_dir) << ']';
       auto child = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << command << "]: System: "sv << ec.message();
@@ -320,8 +342,8 @@ namespace proc {
       const auto command = prepare_command(_app.cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
-      BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
+                                              boost_path_from_utf8(_app.working_dir);
+      BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << boost_path_to_utf8(working_dir) << ']';
       _process = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, &_process_group);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
@@ -394,7 +416,7 @@ namespace proc {
       const auto command = prepare_command(cmd.undo_cmd);
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+                                              boost_path_from_utf8(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
       auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
 
@@ -558,7 +580,7 @@ namespace proc {
 
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(cmd, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+                                              boost_path_from_utf8(_app.working_dir);
       auto child = platf::run_command(iter->elevated, true, cmd, working_dir, _env, nullptr, ec, nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run cmd ["sv << cmd << "]: System: "sv << ec.message();
@@ -844,23 +866,27 @@ namespace proc {
   std::optional<proc::proc_t>
   parse(const std::string &file_name) {
     pt::ptree tree;
+    int app_index = -1;
+    int menu_index = -1;
 
     try {
       file_handler::read_json(file_name, tree);
 
       auto &apps_node = tree.get_child("apps"s);
-      auto &env_vars = tree.get_child("env"s);
 
       auto this_env = boost::this_process::environment();
 
-      for (auto &[name, val] : env_vars) {
-        this_env[name] = parse_env_val(this_env, val.get_value<std::string>());
+      // An apps file without an "env" node is valid: there are just no extra variables.
+      if (auto env_vars = tree.get_child_optional("env"s)) {
+        for (auto &[name, val] : *env_vars) {
+          this_env[name] = parse_env_val(this_env, val.get_value<std::string>());
+        }
       }
 
       std::set<std::string> ids;
       std::vector<proc::ctx_t> apps;
-      int i = 0;
       for (auto &[_, app_node] : apps_node) {
+        ++app_index;
         proc::ctx_t ctx;
 
         auto prep_nodes_opt = app_node.get_child_optional("prep-cmd"s);
@@ -916,12 +942,14 @@ namespace proc {
 
           menu_cmds.reserve(menu_nodes.size());
           for (auto &[_, menu_node] : menu_nodes) {
+            ++menu_index;
             auto id = menu_node.get<std::string>("id"s);
             auto name = menu_node.get<std::string>("name"s);
             auto do_cmd = parse_env_val(this_env, menu_node.get<std::string>("cmd"s));
             auto elevated = menu_node.get_optional<bool>("elevated");
             menu_cmds.emplace_back(std::move(id), std::move(name), std::move(do_cmd), std::move(elevated.value_or(false)));
           }
+          menu_index = -1;
         }
 
         std::vector<std::string> detached;
@@ -1024,7 +1052,7 @@ namespace proc {
           };
         }
 
-        auto possible_ids = calculate_app_id(name, ctx.image_path, i++);
+        auto possible_ids = calculate_app_id(name, ctx.image_path, app_index);
         if (ids.count(std::get<0>(possible_ids)) == 0) {
           // Avoid using index to generate id if possible
           ctx.id = std::get<0>(possible_ids);
@@ -1048,7 +1076,14 @@ namespace proc {
       };
     }
     catch (std::exception &e) {
-      BOOST_LOG(error) << e.what();
+      std::ostringstream context;
+      if (app_index >= 0) {
+        context << " at apps[" << app_index << ']';
+      }
+      if (menu_index >= 0) {
+        context << ".menu-cmd[" << menu_index << ']';
+      }
+      BOOST_LOG(error) << "Could not load application list [" << file_name << "]" << context.str() << ": " << e.what();
     }
 
     return std::nullopt;

@@ -323,17 +323,10 @@ namespace platf {
 
   void
   print_status(const std::string_view &prefix, HRESULT status) {
-    char err_string[1024];
-
-    DWORD bytes = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-      nullptr,
-      status,
-      MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-      err_string,
-      sizeof(err_string),
-      nullptr);
-
-    BOOST_LOG(error) << prefix << ": "sv << std::string_view { err_string, bytes };
+    // FormatMessageW returns UTF-16 from the system message table. The ANSI
+    // form returned the text in the process code page, which is not UTF-8 on a
+    // non-English Windows and made the log line unreadable in the viewer.
+    BOOST_LOG(error) << prefix << ": "sv << format_message_utf8(static_cast<DWORD>(status));
   }
 
   bool
@@ -938,12 +931,14 @@ namespace platf {
             continue;
           }
 
-          // If not found in provided env, try the current process environment
-          // Use GetEnvironmentVariableA for Windows (case-insensitive)
-          char sys_val_buf[32768];
-          DWORD sys_len = GetEnvironmentVariableA(var_name.c_str(), sys_val_buf, sizeof(sys_val_buf));
-          if (sys_len > 0 && sys_len < sizeof(sys_val_buf)) {
-            result += sys_val_buf;
+          // If not found in provided env, try the current process environment.
+          // The command text is UTF-8, so the variable name and its value go
+          // through the wide API; the ANSI value was in the system code page.
+          const std::wstring wide_name = from_utf8(var_name);
+          std::wstring sys_val_buf(32768, L'\0');
+          DWORD sys_len = wide_name.empty() ? 0 : GetEnvironmentVariableW(wide_name.c_str(), sys_val_buf.data(), static_cast<DWORD>(sys_val_buf.size()));
+          if (sys_len > 0 && sys_len < sys_val_buf.size()) {
+            result += to_utf8(std::wstring(sys_val_buf.data(), sys_len));
             i = end + 1;
             continue;
           }
@@ -1226,6 +1221,25 @@ namespace platf {
   bp::child
   run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
     std::wstring start_dir = working_dir.wstring();
+
+    // Validate lpCurrentDirectory before CreateProcessW for an actionable log entry.
+    // CreateProcessW only reports ERROR_DIRECTORY (267) for an invalid directory.
+    if (!start_dir.empty()) {
+      // Keep drive roots such as "C:\" intact.
+      std::wstring probe_dir = start_dir;
+      while (probe_dir.size() > 1 && (probe_dir.back() == L'\\' || probe_dir.back() == L'/') && probe_dir[probe_dir.size() - 2] != L':') {
+        probe_dir.pop_back();
+      }
+
+      const auto probe_attributes = GetFileAttributesW(probe_dir.c_str());
+      if (probe_attributes == INVALID_FILE_ATTRIBUTES ||
+          (probe_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        const auto probe_error = probe_attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
+        BOOST_LOG(warning) << "Working directory ["sv << to_utf8(start_dir) << "] does not exist or is not accessible (error "
+                           << util::hex(probe_error).to_string_view() << ")."sv;
+      }
+    }
+
     HANDLE job = group ? group->native_handle() : nullptr;
     STARTUPINFOEXW startup_info = create_startup_info(file, job ? &job : nullptr, ec);
     PROCESS_INFORMATION process_info;
@@ -2454,6 +2468,109 @@ namespace platf {
     }
 
     return output;
+  }
+
+  std::string
+  to_utf8(std::string_view text, UINT code_page) {
+    if (text.empty()) {
+      return {};
+    }
+
+    const DWORD strict_flags = (code_page == CP_UTF8 || code_page == 54936) ? MB_ERR_INVALID_CHARS : 0;
+    const auto *source = text.data();
+    const int source_size = static_cast<int>(text.size());
+
+    int wide_size = MultiByteToWideChar(code_page, strict_flags, source, source_size, nullptr, 0);
+    DWORD flags = strict_flags;
+    if (wide_size <= 0) {
+      flags = 0;
+      wide_size = MultiByteToWideChar(code_page, flags, source, source_size, nullptr, 0);
+    }
+    if (wide_size <= 0) {
+      return {};
+    }
+
+    std::wstring wide(wide_size, L'\0');
+    int converted = MultiByteToWideChar(code_page, flags, source, source_size, wide.data(), wide_size);
+    if (converted <= 0 && flags != 0) {
+      flags = 0;
+      converted = MultiByteToWideChar(code_page, flags, source, source_size, wide.data(), wide_size);
+    }
+    if (converted <= 0) {
+      return {};
+    }
+    wide.resize(converted);
+    return to_utf8(wide);
+  }
+
+  bool
+  is_valid_utf8(std::string_view text) {
+    if (text.empty()) {
+      return true;
+    }
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0) > 0;
+  }
+
+  std::string
+  to_utf8_best_effort(std::string_view text, UINT fallback_code_page) {
+    if (is_valid_utf8(text)) {
+      return std::string { text };
+    }
+    auto converted = to_utf8(text, fallback_code_page);
+    if (!converted.empty()) {
+      return converted;
+    }
+    return to_utf8(text, CP_UTF8);
+  }
+
+  std::string
+  format_message_utf8(DWORD message_id, DWORD language_id) {
+    // HRESULT_FROM_WIN32 keeps the Win32 code in the low word; the system
+    // message table is indexed by that code, not by the full HRESULT.
+    DWORD table_id = message_id;
+    if ((message_id & 0xFFFF0000u) == 0x80070000u) {
+      table_id = message_id & 0xFFFFu;
+    }
+
+    wchar_t stack_buffer[1024];
+    DWORD length = FormatMessageW(
+      FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+      nullptr,
+      table_id,
+      language_id,
+      stack_buffer,
+      static_cast<DWORD>(std::size(stack_buffer)),
+      nullptr);
+
+    std::wstring message;
+    if (length > 0) {
+      message.assign(stack_buffer, length);
+    }
+    else {
+      LPWSTR allocated = nullptr;
+      length = FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_ALLOCATE_BUFFER,
+        nullptr,
+        table_id,
+        language_id,
+        reinterpret_cast<LPWSTR>(&allocated),
+        1024,
+        nullptr);
+      if (length > 0 && allocated != nullptr) {
+        message.assign(allocated, length);
+        LocalFree(allocated);
+      }
+    }
+
+    while (!message.empty() && (message.back() == L'\r' || message.back() == L'\n' || message.back() == L' ' || message.back() == L'\t')) {
+      message.pop_back();
+    }
+    if (message.empty()) {
+      std::ostringstream fallback;
+      fallback << "unknown system message 0x" << std::hex << std::uppercase << message_id;
+      return fallback.str();
+    }
+    return to_utf8(message);
   }
 
   std::string

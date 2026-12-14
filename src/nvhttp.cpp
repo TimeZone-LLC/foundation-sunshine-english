@@ -902,7 +902,14 @@ namespace nvhttp {
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
-    const bool no_active_sessions { rtsp_stream::session_count() == 0 };
+    // A session whose ticket is published but whose RTSP handshake is not done yet (or whose launch is still being
+    // prepared) is not in session_count() yet, but it owns the display: preparing it again here destroys the virtual
+    // display that client is about to capture.
+    const bool session_starting { rtsp_stream::session_starting_or_active() && rtsp_stream::session_count() == 0 };
+    const bool no_active_sessions { rtsp_stream::session_count() == 0 && !session_starting };
+    if (session_starting) {
+      BOOST_LOG(info) << "Resume while another session is starting: keeping its display and encoder setup"sv;
+    }
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }

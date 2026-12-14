@@ -26,6 +26,10 @@
 #include "logging.h"
 #include "file_handler.h"
 
+#ifdef _WIN32
+  #include "src/platform/windows/misc.h"
+#endif
+
 extern "C" {
 #include <libavutil/log.h>
 }
@@ -159,7 +163,7 @@ namespace logging {
 
   void
   formatter(const boost::log::record_view &view, boost::log::formatting_ostream &os) {
-    constexpr const char *message = "Message";
+    constexpr const char *message_attribute = "Message";
     constexpr const char *severity = "Severity";
 
     auto log_level = view.attribute_values()[severity].extract<int>().get();
@@ -198,8 +202,18 @@ namespace logging {
     auto t = std::chrono::system_clock::to_time_t(now);
     auto lt = *std::localtime(&t);
 
+    const auto message_value = view.attribute_values()[message_attribute].extract<std::string>();
+    std::string message = message_value ? message_value.get() : std::string {};
+#ifdef _WIN32
+    // A third-party library or a CRT error string can still hand us the legacy
+    // ANSI code page. The file and both streams are UTF-8, so keep valid UTF-8
+    // and convert only a line that is not.
+    if (!platf::is_valid_utf8(message)) {
+      message = platf::to_utf8_best_effort(message, GetACP());
+    }
+#endif
     os << "["sv << std::put_time(&lt, "%Y-%m-%d %H:%M:%S.") << boost::format("%03u") % ms.count() << "]: "sv
-       << log_type << view.attribute_values()[message].extract<std::string>();
+       << log_type << message;
   }
 
   /**
