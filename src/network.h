@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -56,6 +58,20 @@ namespace net {
   host_create(af_e af, ENetAddress &addr, std::uint16_t port);
 
   /**
+   * @brief Fill an ENet address from a host string and port.
+   *
+   * Numeric IPv4 and IPv6 addresses are converted directly, so wildcard addresses such as `::` work even when the
+   * host has no non-loopback address of that family. Host names are resolved through ENet.
+   *
+   * @param addr ENet address to fill.
+   * @param host Numeric address or host name.
+   * @param port UDP port number.
+   * @return `true` if the address was filled, `false` if the host could not be resolved.
+   */
+  bool
+  set_enet_address(ENetAddress &addr, const std::string &host, std::uint16_t port);
+
+  /**
    * @brief Get the address family enum value from a string.
    * @param view The config option value.
    * @return The address family enum value.
@@ -105,6 +121,15 @@ namespace net {
    */
   boost::asio::ip::address
   normalize_address(boost::asio::ip::address address);
+
+  /**
+   * @brief Compare a socket peer with a stored numeric address, including IPv4-mapped IPv6.
+   * @param peer The socket peer address.
+   * @param stored_address The numeric address recorded for a session.
+   * @return `true` if both name the same address after normalization; unparsable addresses never match.
+   */
+  bool
+  peer_address_matches(const boost::asio::ip::address &peer, std::string_view stored_address);
 
   /**
    * @brief Get the given address in normalized string form.

@@ -113,6 +113,16 @@ function handleCommandOrderChanged(newOrder) {
         v-model="config.stop_on_last_video_session"
         default="false"
       ></Checkbox>
+
+      <!-- Also end the app when the last video session ends -->
+      <Checkbox
+        v-if="String(config?.stop_on_last_video_session ?? 'false') === 'true'"
+        container-class="settings-field settings-toggle-field"
+        id="stop_and_terminate_on_last_video_session"
+        locale-prefix="config"
+        v-model="config.stop_and_terminate_on_last_video_session"
+        default="false"
+      ></Checkbox>
     </div>
   </div>
 </template>

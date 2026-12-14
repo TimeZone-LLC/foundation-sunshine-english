@@ -573,6 +573,7 @@ namespace config {
   stream_t stream {
     10s,  // ping_timeout
     false,  // stop_on_last_video_session
+    false,  // stop_and_terminate_on_last_video_session
 
     APPS_JSON_PATH,
 
@@ -1634,6 +1635,7 @@ namespace config {
       stream.ping_timeout = std::chrono::milliseconds(to);
     }
     bool_f(vars, "stop_on_last_video_session", stream.stop_on_last_video_session);
+    bool_f(vars, "stop_and_terminate_on_last_video_session", stream.stop_and_terminate_on_last_video_session);
 
     int_between_f(vars, "lan_encryption_mode", stream.lan_encryption_mode, { 0, 2 });
     int_between_f(vars, "wan_encryption_mode", stream.wan_encryption_mode, { 0, 2 });
@@ -1653,8 +1655,9 @@ namespace config {
     }
 #endif
 
-    int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
-    int_between_f(vars, "lan_fec_percentage", stream.lan_fec_percentage, {0, 255});
+    // 0 disables parity; values above 100 are rejected and keep the previous setting.
+    int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 100});
+    int_between_f(vars, "lan_fec_percentage", stream.lan_fec_percentage, {0, 100});
     bool_f(vars, "lan_video_pacing", stream.lan_video_pacing);
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);

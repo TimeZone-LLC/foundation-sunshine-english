@@ -44,6 +44,7 @@ extern "C" {
 #include "video.h"
 #include "video_dolby_vision.h"
 #include "video_hdr_metadata.h"
+#include "video_idle_policy.h"
 #include "video_probe.h"
 
 #ifdef _WIN32
@@ -3663,6 +3664,7 @@ namespace video {
     }
 
     blank_output::edge_tracker_t blank_edge;
+    auto last_encode_time = std::chrono::steady_clock::now();
 
     while (true) {
       // Break out of the encoding loop if any of the following are true:
@@ -3788,12 +3790,18 @@ namespace video {
       // This allows the stream framerate to match the render framerate for VRR support
       // However, if minimum_fps_target is set, or input activity boost is active, we still encode
       // to maintain a temporary minimum FPS floor for better visual input feedback.
-      if (config::video.variable_refresh_rate && !blank_edge.blanked() && !has_new_frame && !requested_idr_frame) {
-        // Only skip if minimum_fps_target is 0 (disabled) and input activity boost is inactive.
-        if (config::video.minimum_fps_target == 0 && !input_boost_active) {
-          continue;
-        }
-        // If minimum_fps_target is set or boost is active, we'll encode anyway to maintain minimum FPS.
+      // The first frame of the session and a repeat after vrr_idle_keepalive of silence are never skipped: with nothing
+      // moving on the display the client would otherwise receive no video packet at all and give up.
+      if (!blank_edge.blanked() &&
+          vrr_may_skip_encode(
+            config::video.variable_refresh_rate,
+            has_new_frame,
+            requested_idr_frame,
+            config::video.minimum_fps_target,
+            input_boost_active,
+            static_cast<std::uint64_t>(frame_nr - 1),
+            std::chrono::steady_clock::now() - last_encode_time)) {
+        continue;
       }
 
       // Re-check immediately before submitting work. Capture teardown can race
@@ -3810,6 +3818,7 @@ namespace video {
       }
 
       session->request_normal_frame();
+      last_encode_time = std::chrono::steady_clock::now();
     }
   }
 

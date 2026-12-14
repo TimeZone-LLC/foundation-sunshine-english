@@ -1401,4 +1401,9 @@ namespace platf {
       BOOST_LOG(error) << "Failed to restore dumpable process state: "sv << std::strerror(errno);
     }
   }
+
+  std::optional<bool>
+  query_session_locked() {
+    return std::nullopt;
+  }
 }  // namespace platf

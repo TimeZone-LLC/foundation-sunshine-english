@@ -40,6 +40,11 @@ extern "C" {
 // clang-format on
 }
 
+#ifndef ML_FF_HOST_SESSION_STATE
+  // Mirrors moonlight-common-c's client feature flag until the submodule carries it.
+  #define ML_FF_HOST_SESSION_STATE 0x100
+#endif
+
 #ifndef DATA_SHARDS_MAX
   #define DATA_SHARDS_MAX 255
 #endif
@@ -52,6 +57,7 @@ extern "C" {
 #include "haptics/authored_ir.h"
 #include "rtsp.h"
 #include "input.h"
+#include "session_join_stage.h"
 #include "logging.h"
 #include "mic_mixer.h"
 #include "network.h"
@@ -94,6 +100,7 @@ extern "C" {
 #define IDX_DS5_HAPTICS_PCM 22  // Authored DualSense actuator PCM (Sunshine protocol extension)
 #define IDX_DS5_HAPTICS_IR_V2 23  // Device-independent analyzed haptics (Sunshine protocol extension)
 #define IDX_TEXT_CONTEXT 24  // Remote text focus/context update (Sunshine protocol extension)
+#define IDX_HOST_SESSION_STATE 25  // Host session lock state (Sunshine protocol extension)
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -121,6 +128,7 @@ static const short packetTypes[] = {
   0x550A,  // Authored DualSense haptics PCM (Sunshine protocol extension)
   0x550B,  // Device-independent DualSense haptics IR v2 (Sunshine protocol extension)
   0x550C,  // Remote text context update (Sunshine protocol extension)
+  0x550E,  // Host session lock state (Sunshine protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -143,7 +151,16 @@ namespace stream {
   }
 
   namespace {
-    boost::atomic_flag global_cancel_pending = BOOST_ATOMIC_FLAG_INIT;
+    // Pending global cancel state: a cancel is accepted while idle, and an
+    // explicit /cancel arriving while one is pending merges into it. The
+    // terminate intent is sticky: once any accepted request wants the app
+    // terminated, the in-flight cancel ends the app too.
+    enum cancel_state_e : int {
+      cancel_idle = 0,
+      cancel_stop = 1,
+      cancel_stop_and_terminate = 2,
+    };
+    boost::atomic<int> global_cancel_state { cancel_idle };
 
     std::uint32_t
     read_dynamic_param_u32(std::string_view payload, std::size_t offset) {
@@ -462,6 +479,17 @@ namespace stream {
     //   session refers to broadcast_ctx_t
     //   broadcast_ctx_t refers to control_server_t
     // Therefore, iterate is implemented further down the source file
+    /**
+     * @brief Service the control socket once and dispatch the resulting ENet event to its session.
+     *
+     * Every event refreshes the session's inbound inactivity deadline (`pingTimeout`). A connect event also
+     * configures the peer's ENet retry timeout, which is separate from that deadline. ENet's defaults are floors:
+     * the minimum is the larger of ENet's default minimum (5 s) and `ping_timeout`, so a short outage does not drop
+     * the client, and the maximum is the larger of ENet's default maximum (30 s) and `ping_timeout`. A
+     * `ping_timeout` below the defaults therefore never ends an active session earlier than ENet would.
+     *
+     * @param timeout Maximum time to wait for the operation.
+     */
     void
     iterate(std::chrono::milliseconds timeout);
 
@@ -671,6 +699,9 @@ namespace stream {
       bool cursor_visible = false;
       std::uint64_t cursor_failed_revision = 0;
       std::uint32_t cursor_send_failures = 0;
+
+      // Last lock state delivered to a client that negotiated ML_FF_HOST_SESSION_STATE.
+      std::optional<bool> host_session_locked_sent;
 
       std::unique_ptr<haptics::authored_ir_session_t> authored_haptics;
       bool authored_haptics_init_failed = false;
@@ -1178,9 +1209,18 @@ namespace stream {
             call(message->first, session, message->second, false);
           }
         } break;
-        case ENET_EVENT_TYPE_CONNECT:
+        case ENET_EVENT_TYPE_CONNECT: {
           BOOST_LOG(info) << "CLIENT CONNECTED"sv;
-          break;
+          // Without this the peer keeps ENet's default timeout (5 s minimum), so a short network outage
+          // drops the client even though the session itself tolerates ping_timeout. Extend ENet's retry
+          // window when the session's inactivity timeout needs more time; never shorten ENet's defaults.
+          const auto ping_timeout = static_cast<enet_uint32>(config::stream.ping_timeout.count());
+          enet_peer_timeout(
+            event.peer,
+            0,
+            std::max<enet_uint32>(ENET_PEER_TIMEOUT_MINIMUM, ping_timeout),
+            std::max<enet_uint32>(ENET_PEER_TIMEOUT_MAXIMUM, ping_timeout));
+        } break;
         case ENET_EVENT_TYPE_DISCONNECT:
           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
           // No more clients to send video data to ^_^
@@ -1800,18 +1840,26 @@ namespace stream {
     return 0;
   }
 
-  int
-  send_text_context(session_t *session, const text_context::payload_t &payload) {
-    if (!session->control.peer || session->config.controlProtocolType != 13 ||
-        payload.size() != text_context::kWireSize) {
+  /**
+   * Frame, encrypt and send a small Sunshine extension payload on the v2 control stream.
+   * Returns 0 on success, -1 on failure.
+   */
+  static int
+  send_control_payload(session_t *session, std::uint16_t type, std::string_view payload, std::string_view name) {
+    if (!session->control.peer || session->config.controlProtocolType != 13) {
       return -1;
     }
-    const std::size_t plaintext_size = sizeof(control_header_v2) + payload.size();
-    std::vector<std::uint8_t> plaintext(plaintext_size);
+    if (payload.size() > std::numeric_limits<std::uint16_t>::max()) {
+      BOOST_LOG(warning) << "Refusing oversized "sv << name << " payload"sv;
+      return -1;
+    }
+    std::vector<std::uint8_t> plaintext(sizeof(control_header_v2) + payload.size());
     auto *hdr = reinterpret_cast<control_header_v2 *>(plaintext.data());
-    hdr->type = packetTypes[IDX_TEXT_CONTEXT];
+    hdr->type = type;
     hdr->payloadLength = static_cast<std::uint16_t>(payload.size());
-    std::memcpy(plaintext.data() + sizeof(control_header_v2), payload.data(), payload.size());
+    if (!payload.empty()) {
+      std::memcpy(plaintext.data() + sizeof(control_header_v2), payload.data(), payload.size());
+    }
 
     std::vector<std::uint8_t> encrypted(
       sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(plaintext.size()) +
@@ -1820,10 +1868,28 @@ namespace stream {
       std::string_view {reinterpret_cast<char *>(plaintext.data()), plaintext.size()},
       encrypted.data(), encrypted.size());
     if (view.empty() || session->broadcast_ref->control_server.send(view, session->control.peer)) {
-      BOOST_LOG(warning) << "Couldn't send remote text context packet"sv;
+      BOOST_LOG(warning) << "Couldn't send "sv << name << " packet"sv;
       return -1;
     }
     return 0;
+  }
+
+  int
+  send_text_context(session_t *session, const text_context::payload_t &payload) {
+    if (payload.size() != text_context::kWireSize) {
+      return -1;
+    }
+    return send_control_payload(session, packetTypes[IDX_TEXT_CONTEXT],
+      std::string_view {reinterpret_cast<const char *>(payload.data()), payload.size()},
+      "remote text context"sv);
+  }
+
+  int
+  send_host_session_state(session_t *session, bool locked) {
+    // 0x550E v1: version:u8, state:u8 (0 unlocked, 1 locked), reserved:u16.
+    const std::array<char, 4> payload {1, static_cast<char>(locked ? 1 : 0), 0, 0};
+    return send_control_payload(session, packetTypes[IDX_HOST_SESSION_STATE],
+      std::string_view {payload.data(), payload.size()}, "host session state"sv);
   }
 
   int
@@ -2402,6 +2468,8 @@ namespace stream {
     // termination when we shut down.
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+    std::optional<bool> host_session_locked;
+    auto next_host_session_poll = std::chrono::steady_clock::time_point {};
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
       bool has_ds5_haptics_session = false;
@@ -2451,6 +2519,20 @@ namespace stream {
             has_session_awaiting_peer = true;
           }
           else {
+            if (session->config.mlFeatureFlags & ML_FF_HOST_SESSION_STATE) {
+              // Polled lazily so hosts without opted-in clients never query WTS.
+              if (now >= next_host_session_poll) {
+                host_session_locked = platf::query_session_locked();
+                next_host_session_poll = now + 500ms;
+              }
+              if (host_session_locked && session->control.host_session_locked_sent != host_session_locked &&
+                  send_host_session_state(session, *host_session_locked) == 0) {
+                session->control.host_session_locked_sent = host_session_locked;
+                BOOST_LOG(info) << "Host session state sent: locked="sv << *host_session_locked
+                                << ", session="sv << session->launch_session_id;
+              }
+            }
+
             // 音频触觉转普通振动也需要及时处理反馈，不能只按客户端 PCM/IR 能力判断。
             has_ds5_haptics_session |=
               input::has_ds5_audio_haptics(session->input);
@@ -4226,8 +4308,10 @@ namespace stream {
     }
 
     void
-    request_global_cancel(std::string_view source, bool require_no_video_session) {
-      if (!global_cancel_pending.test_and_set(boost::memory_order_acq_rel)) {
+    request_global_cancel(std::string_view source, bool require_no_video_session, bool terminate_app) {
+      const int desired = terminate_app ? cancel_stop_and_terminate : cancel_stop;
+      int expected = cancel_idle;
+      if (global_cancel_state.compare_exchange_strong(expected, desired, boost::memory_order_acq_rel, boost::memory_order_acquire)) {
         BOOST_LOG(info) << source << " accepted; stopping all streaming sessions asynchronously"sv;
         rtsp_stream::terminate_sessions_async_if(
           stop_reason_e::client_cancel,
@@ -4237,17 +4321,20 @@ namespace stream {
                     rtsp_stream::pending_session_count() == 0);
           },
           [](bool termination_started) {
-            auto clear_pending = util::fail_guard([]() {
-              global_cancel_pending.clear(boost::memory_order_release);
-            });
-
             if (!termination_started) {
+              // The cancel was superseded (for example by a client resuming);
+              // release the slot so later requests are accepted.
+              global_cancel_state.exchange(cancel_idle, boost::memory_order_acq_rel);
               return;
             }
 
             try {
-              if (proc::proc.running() > 0) {
-                proc::proc.terminate();
+              // Consume the merged intent: an explicit /cancel that arrived
+              // while this cancel was pending upgrades the slot to terminate.
+              if (global_cancel_state.exchange(cancel_idle, boost::memory_order_acq_rel) == cancel_stop_and_terminate) {
+                if (proc::proc.running() > 0) {
+                  proc::proc.terminate();
+                }
               }
             }
             catch (const std::exception &e) {
@@ -4272,6 +4359,10 @@ namespace stream {
         );
       }
       else {
+        // Merge into the in-flight cancel; upgrading to terminate is sticky.
+        if (terminate_app && expected == cancel_stop) {
+          global_cancel_state.compare_exchange_strong(expected, cancel_stop_and_terminate, boost::memory_order_acq_rel, boost::memory_order_acquire);
+        }
         BOOST_LOG(debug) << "Global app cancel is already in progress"sv;
       }
     }
@@ -4291,26 +4382,76 @@ namespace stream {
       session.shutdown_event->raise(true);
     }
 
+    namespace join_hang {
+      // One function per step, on purpose: the top frames of the crash report name the function, so the step that hung is read from the group of the reports without a
+      // dump. noinline and a message of their own keep the linker from folding them into one.
+#define SS_JOIN_TRAP(fn, text, budget)                                                                    \
+  [[gnu::noinline]] void                                                                                  \
+  fn() {                                                                                                  \
+    BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in " budget " seconds, " text ""sv;  \
+    logging::log_flush();                                                                                 \
+    lifetime::debug_trap();                                                                               \
+  }
+      SS_JOIN_TRAP(hung_in_video_thread, "the video thread did not return", "10")
+      SS_JOIN_TRAP(hung_in_audio_thread, "the audio thread did not return", "10")
+      SS_JOIN_TRAP(hung_in_live_session, "the broadcast threads kept the session", "10")
+      SS_JOIN_TRAP(hung_in_control_end, "the control thread did not end", "10")
+      SS_JOIN_TRAP(hung_in_input_reset, "input reset did not finish", "60")
+      SS_JOIN_TRAP(hung_in_display_restore, "the display restore did not finish", "60")
+      SS_JOIN_TRAP(hung_in_platform_stop, "the platform reset did not finish", "60")
+      SS_JOIN_TRAP(hung_in_bookkeeping, "the end of the session was not recorded", "60")
+#undef SS_JOIN_TRAP
+
+      void
+      trap(streaming::join_stage_e at) {
+        switch (at) {
+          case streaming::join_stage_e::video_thread: hung_in_video_thread(); break;
+          case streaming::join_stage_e::audio_thread: hung_in_audio_thread(); break;
+          case streaming::join_stage_e::live_session: hung_in_live_session(); break;
+          case streaming::join_stage_e::control_end: hung_in_control_end(); break;
+          case streaming::join_stage_e::input_reset: hung_in_input_reset(); break;
+          case streaming::join_stage_e::display_restore: hung_in_display_restore(); break;
+          case streaming::join_stage_e::platform_stop: hung_in_platform_stop(); break;
+          case streaming::join_stage_e::bookkeeping: hung_in_bookkeeping(); break;
+        }
+      }
+    }  // namespace join_hang
+
     void
     join(session_t &session) {
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
-      auto task = []() {
-        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds."sv;
-        logging::log_flush();
-        lifetime::debug_trap();
-      };
-      auto force_kill = task_pool.pushDelayed(task, 10s).task_id;
-      auto fg = util::fail_guard([&force_kill]() {
-        // Cancel the kill task if we manage to return from this function
+      //
+      // The limit follows the step: the threads of the stream keep 10 seconds, the steps after them (platform reset,
+      // the record of the end) get 60, and the trap is a function per step, so the stack of the crash report names
+      // the step (src/session_join_stage.h).
+      //
+      // This call owns its progress, and the watchdog is armed again at every step with the limit of that step.
+      // A callback armed for a step the session already left, or for a session that already returned, does nothing.
+      const auto progress = std::make_shared<streaming::join_progress_t>();
+      task_pool_util::TaskPool::task_id_t force_kill = nullptr;  // cancelling null matches no task
+      auto fg = util::fail_guard([&]() {
+        // Cancel the kill task if we manage to return from this function; a callback that is already queued finds the session finished.
+        progress->finish();
         task_pool.cancel(force_kill);
       });
+      const auto enter = [&](streaming::join_stage_e next) {
+        const auto generation = progress->enter(next);
+        task_pool.cancel(force_kill);
+        force_kill = task_pool.pushDelayed([progress, generation]() {
+          if (const auto at = progress->hung_stage(generation)) {
+            join_hang::trap(*at);
+          }
+        }, streaming::join_stage_budget(next)).task_id;
+      };
+      enter(streaming::join_stage_e::video_thread);
 
       if (session.input_only_mode && !session.control_only) {
         BOOST_LOG(debug) << "Waiting for input-only compatibility video to end..."sv;
         session.videoThread.join();
         BOOST_LOG(debug) << "Waiting for input-only audio to end..."sv;
+        enter(streaming::join_stage_e::audio_thread);
         session.audioThread.join();
       }
       // 仅控制流会话没有视频/音频线程
@@ -4318,15 +4459,18 @@ namespace stream {
         BOOST_LOG(debug) << "Waiting for video to end..."sv;
         session.videoThread.join();
         BOOST_LOG(debug) << "Waiting for audio to end..."sv;
+        enter(streaming::join_stage_e::audio_thread);
         session.audioThread.join();
       }
       else {
         BOOST_LOG(debug) << "Control-only session: skipping video/audio thread join"sv;
       }
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
+      enter(streaming::join_stage_e::control_end);
       session.controlEnd.view();
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
+      enter(streaming::join_stage_e::input_reset);
       input::reset(session.input);
       tray_state::remove_session(session.launch_session_id);
 
@@ -4340,6 +4484,7 @@ namespace stream {
 
       // Only real video sessions acquire the platform streaming optimizations.
       if (!session.control_only && !session.input_only_mode && unregister_video_session() == 0) {
+        enter(streaming::join_stage_e::platform_stop);
 #ifdef _WIN32
         // Restore the touch-keyboard registry transaction started at stream start.
         touch_kb::end_session();
@@ -4349,7 +4494,8 @@ namespace stream {
         if (config::stream.stop_on_last_video_session &&
             stop_reason != stop_reason_e::client_cancel &&
             stop_reason != stop_reason_e::host_terminate) {
-          request_global_cancel("Automatic cancel after the last video session ended"sv, true);
+          request_global_cancel("Automatic cancel after the last video session ended"sv, true,
+            config::stream.stop_and_terminate_on_last_video_session);
         }
       }
 
@@ -4362,6 +4508,7 @@ namespace stream {
       // RTSP restores displays after all joined sessions and pending launches
       // have drained. App lifetime must not suppress that cleanup.
 
+      enter(streaming::join_stage_e::bookkeeping);
       perf::end_session(session.launch_session_id);
 
       // Clean up ABR state for this client
@@ -4837,4 +4984,60 @@ namespace stream {
       return sessions_info;
     }
   }  // namespace session
+
+#ifdef SUNSHINE_TESTS
+  /**
+   * @brief Accept a loopback ENet client on a test control server and read the retry timeout it configured.
+   *
+   * Registers one session with session-ID matching, binds the control server to an ephemeral loopback port and
+   * services a local ENet client with the matching connect data until `control_server_t::iterate()` accepts it.
+   *
+   * @return Minimum and maximum ENet retry timeout of the accepted server peer in milliseconds, or `std::nullopt`
+   *         when no peer was accepted within two seconds.
+   */
+  std::optional<std::pair<std::uint32_t, std::uint32_t>>
+  test_accepted_peer_timeout() {
+    constexpr std::uint32_t connect_data = 0x5E551D01;
+
+    auto session = std::make_unique<session_t>();
+    session->config.mlFeatureFlags = ML_FF_SESSION_ID_V1;
+    session->control.connect_data = connect_data;
+    session->control.peer = nullptr;
+
+    control_server_t server;
+    if (server.bind(net::af_e::IPV4, 0)) {
+      return std::nullopt;
+    }
+    {
+      auto lg = server._sessions.lock();
+      server._sessions->push_back(session.get());
+    }
+
+    net::host_t client { enet_host_create(AF_INET, nullptr, 1, 1, 0, 0) };
+    if (!client) {
+      return std::nullopt;
+    }
+    // Keep the bound IPv4 address and port and replace only the wildcard host with loopback.
+    ENetAddress address = server._host->address;
+    reinterpret_cast<sockaddr_in *>(&address.address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (!enet_host_connect(client.get(), &address, 1, connect_data)) {
+      return std::nullopt;
+    }
+
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> timeout;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!timeout && std::chrono::steady_clock::now() < deadline) {
+      ENetEvent event;
+      enet_host_service(client.get(), &event, 10);
+      server.iterate(10ms);
+      if (session->control.peer) {
+        timeout = std::pair { session->control.peer->timeoutMinimum, session->control.peer->timeoutMaximum };
+      }
+    }
+
+    auto lg = server._peer_to_session.lock();
+    server._peer_to_session->clear();
+    return timeout;
+  }
+#endif
 }  // namespace stream

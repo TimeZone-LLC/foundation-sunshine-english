@@ -24,6 +24,7 @@ const DEFAULT_TABS = [
       min_log_level: 2,
       global_prep_cmd: '[]',
       stop_on_last_video_session: 'disabled',
+      stop_and_terminate_on_last_video_session: 'disabled',
     },
   },
   {

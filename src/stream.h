@@ -183,9 +183,10 @@ namespace stream {
      *
      * @param source 用于本地日志的触发原因，不会作为外部协议数据发送。
      * @param require_no_video_session 是否要求任务执行时仍没有视频会话和待处理的 RTSP 票据。
+     * @param terminate_app Whether the cleanup also ends the running app; a pending request upgrades to terminate when any caller asks for it.
      */
     void
-    request_global_cancel(std::string_view source, bool require_no_video_session = false);
+    request_global_cancel(std::string_view source, bool require_no_video_session = false, bool terminate_app = true);
     
 
 

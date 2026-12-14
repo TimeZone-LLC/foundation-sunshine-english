@@ -199,10 +199,11 @@ namespace config {
   struct stream_t {
     std::chrono::milliseconds ping_timeout;
     bool stop_on_last_video_session;
+    bool stop_and_terminate_on_last_video_session;  ///< With stop_on_last_video_session, also end the running app.
 
     std::string file_apps;
 
-    int fec_percentage;
+    int fec_percentage;  ///< Percentage of forward-error-correction packets to add to the stream (0-100); 0 disables FEC.
     int lan_fec_percentage;  // FEC percentage for peers on the local network; wired links rarely drop packets
     bool lan_video_pacing;  // Pace video sends within a frame for LAN peers; off lets a frame leave at line rate
 
