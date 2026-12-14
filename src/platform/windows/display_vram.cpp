@@ -2,6 +2,8 @@
  * @file src/platform/windows/display_vram.cpp
  * @brief Definitions for handling video ram.
  */
+#include <future>
+#include <vector>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -4734,10 +4736,14 @@ namespace platf::dxgi {
   init() {
     BOOST_LOG(debug) << "Compiling shaders..."sv;
 
+    // Compiling about 60 shaders one after the other costs about a second at every start. D3DCompileFromFile is
+    // thread-safe and every task writes its own blob: each required shader and each optional compute shader runs
+    // as a task of its own.
+    std::vector<std::future<bool>> required;
 #define compile_vertex_shader_helper(x) \
-  if (!(x##_hlsl = compile_vertex_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) return -1;
+  required.push_back(std::async(std::launch::async, [] { return static_cast<bool>(x##_hlsl = compile_vertex_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl")); }));
 #define compile_pixel_shader_helper(x) \
-  if (!(x##_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) return -1;
+  required.push_back(std::async(std::launch::async, [] { return static_cast<bool>(x##_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl")); }));
 
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps);
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_linear);
@@ -4834,8 +4840,15 @@ namespace platf::dxgi {
     compile_optional(convert_yuv420_nv12_cs_linear_scaled_hlsl, SUNSHINE_SHADERS_DIR "/convert_yuv420_nv12_cs_linear_scaled.hlsl", nullptr,
       "Failed to compile NV12 linear scaled compute shader, SDR scaled fast path disabled");
 
+    bool all_required = true;
+    for (auto &task : required) {
+      all_required = task.get() && all_required;
+    }
     for (auto &task : optional) {
       task.get();
+    }
+    if (!all_required) {
+      return -1;
     }
 
     BOOST_LOG(debug) << "Compiled shaders"sv;

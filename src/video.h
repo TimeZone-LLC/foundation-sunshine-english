@@ -192,6 +192,7 @@ namespace video {
     // This is intentionally scoped to a single platf::display() call so encoder
     // probing can avoid mutating the global config::video.capture string.
     std::string capture_backend_override;
+    bool allow_vdd_autoselect = false;  // Real streaming sessions only; never encoder probes.
 
     // Remote display target. This adjusts only metadata sent to the client;
     // it must never mutate a physical host display's EDID, HDR state, or ICC.

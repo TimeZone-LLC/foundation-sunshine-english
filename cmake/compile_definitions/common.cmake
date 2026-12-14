@@ -85,6 +85,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/display_device/vdd_utils.h"
         "${CMAKE_SOURCE_DIR}/src/display_device/vdd_ioctl.cpp"
         "${CMAKE_SOURCE_DIR}/src/display_device/vdd_ioctl.h"
+        "${CMAKE_SOURCE_DIR}/src/display_device/vdd_mode_list.h"
         "${CMAKE_SOURCE_DIR}/src/display_device/vdd_control_ioctl.h"
         "${CMAKE_SOURCE_DIR}/src/upnp.cpp"
         "${CMAKE_SOURCE_DIR}/src/upnp.h"

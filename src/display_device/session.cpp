@@ -436,7 +436,9 @@ namespace display_device {
       BOOST_LOG(info) << "[Display] RDP environment: forcing the RDP virtual display, skipping VDD preparation";
     }
 
-    if (should_prepare_vdd || config.capture == "vdd") {
+    // A capture preference alone must not require a VDD for a physical target.
+    // Keep the hard prerequisite for sessions that actually prepare a VDD.
+    if (should_prepare_vdd) {
       const auto vdd_status = vdd_utils::get_vdd_status();
       if (!vdd_status.is_usable()) {
         const bool missing = !vdd_status.installed;
@@ -1111,9 +1113,10 @@ namespace display_device {
         should_destroy = true;
       }
 
-      // 无头主机保护：如果销毁后会变成无头（VDD 是唯一显示设备），跳过销毁
-      // 这避免了无意义的销毁+重建循环（device ID 变化导致 persistent_data 失效）
-      if (should_destroy) {
+      // Headless host protection: only active when headless mode (vdd_headless_create_enabled) is on.
+      // If teardown would leave the host headless (VDD is the only display), skip it to avoid a
+      // pointless destroy and recreate cycle (device ID changes invalidate persistent_data).
+      if (should_destroy && config::video.vdd_headless_create_enabled) {
         auto devices = display_device::enum_available_devices();
         bool only_vdd = (devices.size() == 1 && devices.count(vdd_id));
         if (only_vdd || devices.empty()) {

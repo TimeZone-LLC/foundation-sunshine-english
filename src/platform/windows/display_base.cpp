@@ -29,6 +29,7 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE: DWORD {
 } D3DKMT_GPU_PREFERENCE_QUERY_STATE;
 
 #include "display.h"
+#include "vdd_capture_policy.h"
 #include "display_device/windows_utils.h"
 #include "misc.h"
 #include "src/config.h"
@@ -775,8 +776,18 @@ namespace platf::dxgi {
           continue;
         }
 
-        dxgi::output_t::pointer output_p;
-        for (int y = 0; adapter_tmp->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
+        dxgi::output_t::pointer output_p {};
+        for (int y = 0;; ++y) {
+          // Only DXGI_ERROR_NOT_FOUND ends the list; other failures leave output_p unset
+          // (a Session 0 process gets DXGI_ERROR_NOT_CURRENTLY_AVAILABLE).
+          const HRESULT enum_status = adapter_tmp->EnumOutputs(y, &output_p);
+          if (enum_status == DXGI_ERROR_NOT_FOUND) {
+            break;
+          }
+          if (FAILED(enum_status)) {
+            BOOST_LOG(warning) << "[Display Init] Failed to enumerate outputs [0x"sv << util::hex(enum_status).to_string_view() << ']';
+            break;
+          }
           dxgi::output_t output_tmp { output_p };
 
           DXGI_OUTPUT_DESC desc;
@@ -1394,16 +1405,25 @@ namespace platf {
       return nullptr;
     };
 
-    // Build list of capture methods to try
+    // Build list of capture methods to try.
     std::vector<std::string> try_types;
-
     const auto capture_backend = config.capture_backend_override.empty() ? config::video.capture : config.capture_backend_override;
+
+    // Only try direct capture for the actual, unambiguous virtual output.
+    // Automatic encoder/diagnostic probes keep the existing DDX/WGC order.
+    const bool direct_target =
+      (capture_backend == "vdd" || (capture_backend.empty() && config.allow_vdd_autoselect)) &&
+      hwdevice_type == mem_type_e::dxgi && config::video.capture_target != "window" &&
+      (is_running_as_system_user || !display_device::w_utils::is_any_rdp_session_active()) &&
+      dxgi::vdd_capture_policy::is_direct_target(display_device::enum_available_devices(), display_name, ZAKO_NAME);
 
     if (capture_backend.empty()) {
       if (is_running_as_system_user) {
         // WGC is not available in service mode
         try_types = { "ddx" };
-        BOOST_LOG(info) << "Running in service mode, using DDX capture (WGC not available in services)"sv;
+        if (!direct_target) {
+          BOOST_LOG(info) << "Running in service mode, using DDX capture (WGC not available in services)"sv;
+        }
       }
       else {
         try_types = { "ddx", "wgc" };
@@ -1415,12 +1435,19 @@ namespace platf {
       try_types = { "ddx" };
     }
     else if (capture_backend == "vdd") {
-      // Direct VDD capture is preferred, but DDX remains a safe last resort
-      // when the producer cannot represent the selected desktop mode.
-      try_types = { "vdd", "ddx" };
+      // DDX remains a safe last resort when the producer cannot represent the
+      // selected desktop mode; direct capture is prepended below when applicable.
+      try_types = { "ddx" };
+      if (!direct_target) {
+        BOOST_LOG(info) << "Zako Direct is not applicable to the selected capture target; using DDX"sv;
+      }
     }
     else {
       try_types = { capture_backend };
+    }
+
+    if (direct_target) {
+      try_types.insert(try_types.begin(), "vdd");
     }
 
     for (const auto &type : try_types) {
@@ -1506,7 +1533,15 @@ namespace platf {
         << ",Share Sys Mem: "sv << adapter_desc.SharedSystemMemory / 1048576 << " MiB"sv;
 
       dxgi::output_t::pointer output_p {};
-      for (int y = 0; adapter->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
+      for (int y = 0;; ++y) {
+        const HRESULT enum_status = adapter->EnumOutputs(y, &output_p);
+        if (enum_status == DXGI_ERROR_NOT_FOUND) {
+          break;
+        }
+        if (FAILED(enum_status)) {
+          BOOST_LOG(warning) << "Failed to enumerate outputs [0x"sv << util::hex(enum_status).to_string_view() << ']';
+          break;
+        }
         dxgi::output_t output { output_p };
 
         DXGI_OUTPUT_DESC desc;
